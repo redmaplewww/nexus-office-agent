@@ -61,6 +61,10 @@ type RequestContext = {
 /admin/policies /admin/audit /admin/models
 ```
 
+经营管理写入遵循同一闭环契约：带 `riskId` 的决定或问题必须引用当前租户、同一项目中的风险；决定、行动项与对应 Outbox 事件在同一租户事务中提交。行动完成与任务状态迁移必须提交当前 `version`，服务端使用 compare-and-set 拒绝丢失更新；行动进入 `completed` 时必须同时保存非空完成证据。版本冲突返回 `409`，不存在的关联对象返回 `404`。
+
+会议确认转化的决定保存 `sourceMeetingId`，服务端校验来源会议和决定属于同一租户、同一项目；行动项通过 `decisionId` 关联该决定。知识搜索只返回当前已生效且未过期版本，并在引用中返回原始 `sourceRef`、版本定位、有效时间和不泄露 ACL 明细的 `accessBasis`。
+
 ## 3. Agent API
 
 ### 创建运行
@@ -144,7 +148,7 @@ type DomainEvent<T> = {
 /api/integrations/wecom/events
 ```
 
-公开路由只做协议验证、大小限制、完整统一事件信封的幂等持久化和 ACK，不执行模型推理或复杂业务。平台长连接事件调用同一内部 ingestion service。数据库持久化失败时不得返回成功 ACK。
+公开路由只做连接绑定、协议验证、大小限制、HTTP replay claim、完整统一事件信封的 Inbox 幂等持久化和 ACK，不执行模型推理或复杂业务。平台长连接事件复用标准化与 Inbox 层，不使用 HTTP replay claim。Replay claim 记录首次接收时间；若后续 Inbox 持久化失败，平台重试必须使用该时间重新生成稳定事件 ID 并重试 Inbox。数据库首次持久化失败时不得返回成功 ACK；只有 Inbox 已存在的合法 duplicate 才返回平台成功 ACK，同时报告 duplicate 且不得重复入队。
 
 ## 8. Deep Link
 
@@ -162,4 +166,4 @@ M12 的完整资源 API 见 [17 管理智能中枢](./17-management-intelligence
 - `ai_governance.evaluated`
 - `management_channel_action.created` / `management_channel_action.executed`
 
-所有写 API 仍使用请求上下文推导租户和主体、以版本拒绝丢失更新，并通过 Outbox 追加业务事件。
+所有写 API 仍使用请求上下文推导租户和主体、以版本拒绝丢失更新，并通过与业务事实相同的数据库事务追加 Outbox 事件。

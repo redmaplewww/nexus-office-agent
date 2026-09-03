@@ -14,8 +14,8 @@ import { InMemoryManagementLoopRepository } from "@/src/modules/management-loop/
 import { createDevelopmentRequestContext, DEMO_PROJECT_ID } from "@/src/platform/context/development-context";
 
 function fixture(model: ModelGateway = new FakeModelGateway("接口延迟正在压缩灰度验证窗口，建议先缩小灰度范围。")) {
-  const repository = new InMemoryManagementLoopRepository();
-  const management = new ManagementLoopService(repository, new InMemoryEventStore());
+  const repository = new InMemoryManagementLoopRepository(new InMemoryEventStore());
+  const management = new ManagementLoopService(repository);
   const store = new InMemoryAgentStore();
   const tools = new ToolRegistry();
   registerManagementTools(tools, management);
@@ -61,6 +61,15 @@ describe("Agent orchestrator", () => {
     expect(run.usage.degraded).toBe(true);
     expect(run.output?.content).toContain("模型暂时不可用");
     expect(run.output?.citations.length).toBeGreaterThan(0);
+  });
+
+  it("degrades with a clear result when the provider itself is unavailable", async () => {
+    const unavailable: ModelGateway = { async complete() { throw new Error("MODEL_PROVIDER_UNAVAILABLE"); } };
+    const { orchestrator } = fixture(unavailable);
+    const run = await orchestrator.createRun(createDevelopmentRequestContext(), { message: "总结风险" });
+    expect(run.status).toBe("succeeded");
+    expect(run.usage.degraded).toBe(true);
+    expect(run.output?.content).toContain("模型暂时不可用");
   });
 
   it("fails closed on a malformed final model payload", async () => {
