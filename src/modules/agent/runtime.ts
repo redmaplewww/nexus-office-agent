@@ -1,5 +1,6 @@
 import { ManagementContextProvider } from "@/src/modules/agent/application/context-provider";
 import { registerManagementTools } from "@/src/modules/agent/application/management-tools";
+import { registerKnowledgeFileTools } from "@/src/modules/agent/application/knowledge-file-tools";
 import { AgentOrchestrator } from "@/src/modules/agent/application/orchestrator";
 import { InMemoryAgentStore } from "@/src/modules/agent/application/store";
 import type { AgentStore } from "@/src/modules/agent/application/store";
@@ -57,6 +58,8 @@ function buildAgentRuntime(): AgentRuntimeBundle {
     governance: getEnterpriseGovernanceService(), intelligence: getEnterpriseIntelligenceService(),
     knowledge: governanceWorkspace.knowledge, meetings: governanceWorkspace.meetings, workflow: governanceWorkspace.workflow,
   });
+  // E-165：企业信息库的读与起草（草稿区）接到工作会话 Agent 上。
+  registerKnowledgeFileTools(tools, { knowledge: governanceWorkspace.knowledge, drafts: governanceWorkspace.drafts });
   registerTaskCommandTools(tools, taskCommand);
   registerMemberDirectoryTools(tools, getMemberDirectoryService());
   registerWecomAccessControlTools(tools, getWecomAccessControlService());

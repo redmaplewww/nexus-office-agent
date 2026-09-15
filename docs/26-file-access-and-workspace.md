@@ -104,7 +104,30 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
 `tests/integration/knowledge-drafts-postgres.test.ts` 的 `SET ROLE` 用例，其中一条断言专门记录
 "超级用户下同样的查询能读到别的租户的行"）。上生产必须给应用配非超级用户、非 `BYPASSRLS` 的连接角色。
 
-## 6. 与既有实现的关系
+## 6. Agent 侧的三个文件工具（E-165）
+
+工具只有三个，对应三种权限强度，且**没有一个能让 Agent 自己拍板**：
+
+| 工具 | 风险/确认 | 做什么 | 不做什么 |
+|---|---|---|---|
+| `knowledge.list_library` | R0 / 不需要确认 | 列**元数据**：标题、分类、密级、摘要、适用岗位、`kind`（text/file） | 不返回正文 |
+| `knowledge.read_document_text` | R0 / 不需要确认 | 读**文本型**条目正文，带截断与降级告知 | 文件型条目不编造内容；不允许进模型的条目直接拒 |
+| `knowledge.draft_document` | R1 / 不需要确认 | 把起草的文本存进**草稿区**（仅生成者可见、不进检索、TTL 7 天） | **不进企业库**；入库要人确认 |
+
+三条写下来的语义：
+
+- **读不到 ≠ 内容为空**。`read_document_text` 返回三态：`ok`（有正文，超限时 `truncated: true` 且 `notice`
+  说明"共 N 字、只给了前 M 字"）、`unsupported`（文件型条目、平台没有抽取能力 → 明确要求用户下载原件）、
+  `unavailable`（还没生效或已失效 → 说明不能作为现行依据）。给空字符串是错的：模型会把"没有正文"
+  编造成"文件里没有相关规定"。这正是 Codex 那条"截断与降级必须显式告知"的落地。
+- **Agent 能看到什么 = 调用人能看到什么，再叠加模型约束**。列表与读取都走同一个门禁内核，
+  因此密级、适用范围、`agentIndexingAllowed`、状态与有效期与人工界面完全一致；
+  `restricted` 与 `agentIndexingAllowed=false` 的条目对 Agent **连元数据都不给**
+  （"不进模型"就是整条记录都不进，而不是只挡正文）。
+- **起草不是发布**。`draft_document` 的工具描述里写明"草稿区、7 天后清理、不会成为企业正式依据"，
+  并要求模型不得声称已发布或已生效——避免"Agent 写了一份制度"被用户理解成"公司已经发布了制度"。
+
+## 7. 与既有实现的关系
 
 - `KnowledgeService.canRead` 与**写入授权**都已改为调用本内核：检索、详情、下载、入库四条路径共用同一份语义。
   写入路径把内核的结构化拒绝码翻译成既有的 `POLICY_DENIED:<CODE>` 形态，HTTP 层与调用方不受影响。
@@ -116,7 +139,7 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
   写库失败回滚时**只能删本次新建的对象**，删共享对象会把别人正在用的文件一起删掉
   （E-161 的原始实现有这条隐患，E-164 起修掉并有回归测试）。
 
-## 7. 设计来源（Codex CLI harness 对照）
+## 8. 设计来源（Codex CLI harness 对照）
 
 移植时逐项核对过 OpenAI Codex（`openai/codex`，本地稀疏检出于 `D:\yunpai\codex-src`）：
 
@@ -127,19 +150,21 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
 | 保护元数据不可写（`.git`/`.agents`/`.codex`） | `ref.protected` 全拒绝（连管理员也不行） | `protocol/src/permissions.rs:41,56` |
 | 审批不只是 yes/no（`ApprovedForSession`、批准并沉淀为规则） | 后续批次做"授权凭证"（一次性/本会话/沉淀规则）；当前入库确认已支持 `confirmationRef` 留痕 | `protocol/src/approvals.rs:269-398` |
 | 审批的"拒绝"必须带人话理由 | 每个拒绝码都配一句可执行的中文说明 | `core/src/safety.rs:11-14` |
-| 截断与降级必须显式告知（`ImageResizeNotice`、占位符） | 后续批次做"抽取失败/截断/密级降级都要说出来" | `core/src/image_preparation.rs` |
+| 截断与降级必须显式告知（`ImageResizeNotice`、占位符） | `read_document_text` 的三态 + `truncated`/`notice`（E-165） | `core/src/image_preparation.rs` |
 | 审批后"把这次批准沉淀成规则"（`ApprovedExecpolicyAmendment`） | 后续批次（草稿入库目前每次确认） | `protocol/src/approvals.rs:269-398` |
 
 **不照搬**：Codex 的"读"依赖本地 shell + OS 沙箱（seatbelt/landlock），而我们是服务端多租户 Agent，
 没有本地文件系统也没有 shell——所以读走**受控工具通道**，写走**专用工具**，门禁语义自建。
 
-## 8. 后续批次
+## 9. 后续批次
 
-1. 读工具：`work.search_library`（元数据）/ `work.read_document_text`（抽取片段 + 截断与降级告知）
-2. 草稿的 HTTP 与界面：`/api/v1/knowledge/drafts` + 信息库页的"待确认草稿"页签 + 浏览器验收
-3. Agent 工具 `work.draft_document`（写草稿）+ 确认后续跑（走平台既有的 AgentToolJob 确认管线）
-4. 授权凭证：一次性 / 本会话 / 沉淀为规则（对应 Codex 的 `ApprovedForSession` 与 execpolicy 修订）
-5. 对话内 `Attachment{fileRef}` 输入项 + 上传到草稿区
-6. 配额（单文件 25MB / 租户 5GB）与草稿到期提醒并入常驻调度
-7. 对象回收：按摘要统计 `document_versions` 与 `file_drafts` 的引用后再删字节（当前草稿清理只删行）
-8. 账本留存：半年以前的行的清理批次（策略已放行，代码待补）
+1. 草稿的 HTTP 与界面：`/api/v1/knowledge/drafts` + 信息库页的"待确认草稿"页签 + 浏览器验收
+2. 入库工具：`knowledge.publish_draft`（R2、必须人工确认）走平台既有的 AgentToolJob 确认管线，
+   把"Agent 起草 → 人确认 → 入库"接成对话里的一条链路
+3. 授权凭证：一次性 / 本会话 / 沉淀为规则（对应 Codex 的 `ApprovedForSession` 与 execpolicy 修订）
+4. 对话内 `Attachment{fileRef}` 输入项 + 上传到草稿区
+5. 配额（单文件 25MB / 租户 5GB）与草稿到期提醒并入常驻调度
+6. 对象回收：按摘要统计 `document_versions` 与 `file_drafts` 的引用后再删字节（当前草稿清理只删行）
+7. 账本留存：半年以前的行的清理批次（策略已放行，代码待补）
+8. 文件内容进检索：为 PDF/Word 做文本抽取后写入 `knowledge_items`，让 `read_document_text`
+   对文件型条目也能给出片段（当前是显式降级）

@@ -111,6 +111,25 @@ function versionIsEffective(version: DocumentVersion, now: Date): boolean {
     && (expiresAt === undefined || (Number.isFinite(expiresAt) && expiresAt > now.getTime()));
 }
 
+/** 文本读取的三态结果（E-165）：读到了 / 这类条目给不出正文 / 当前不是有效版本。 */
+export type TextReadResult =
+  | {
+    status: "ok"; documentId: string; title: string; kind: DocumentKind; category: DocumentCategory;
+    classification: Document["classification"]; currentVersion: number; version: number; sourceRef?: string;
+    effectiveAt: string; expiresAt?: string; contentDigest: string; text: string; totalChars: number;
+    truncated: boolean; notice?: string; untrustedContent: true;
+  }
+  | {
+    status: "unsupported"; reason: "FILE_KIND_HAS_NO_TEXT"; documentId: string; title: string; kind: DocumentKind;
+    category: DocumentCategory; classification: Document["classification"]; currentVersion: number;
+    fileName?: string; mediaType?: string; sizeBytes?: number; notice: string;
+  }
+  | {
+    status: "unavailable"; reason: "DOCUMENT_NOT_EFFECTIVE"; documentId: string; title: string; kind: DocumentKind;
+    category: DocumentCategory; classification: Document["classification"]; currentVersion: number;
+    effectiveAt: string; expiresAt?: string; notice: string;
+  };
+
 export class KnowledgeService {
   constructor(
     private readonly repository: KnowledgeRepository,
@@ -167,10 +186,12 @@ export class KnowledgeService {
    * 企业信息库列表（E-161）：在"我能读的已发布条目"之上按类型/关键字/适用范围过滤。
    * 过滤放在服务端而不是前端，保证"看不到的条目根本不会出现在响应里"。
    */
-  async listLibrary(context: RequestContext, options: { category?: DocumentCategory; keyword?: string; kind?: DocumentKind; applicableOnly?: boolean; actor?: ActorApplicability } = {}) {
-    const readable = await this.listDocuments(context, false);
+  async listLibrary(context: RequestContext, options: { category?: DocumentCategory; keyword?: string; kind?: DocumentKind; applicableOnly?: boolean; actor?: ActorApplicability; forAgent?: boolean; limit?: number } = {}) {
+    // `forAgent` 决定用哪一档读判定：Agent 走 `read_content`（受限级与"不允许进模型"的条目会被挡掉），
+    // 人走 `read_meta`。少了这个开关，Agent 的列表工具会把不该进模型的文件标题先摆出来。
+    const readable = await this.listDocuments(context, options.forAgent ?? false);
     const keyword = options.keyword?.trim().toLocaleLowerCase("zh-CN");
-    return readable.filter((document) => {
+    const filtered = readable.filter((document) => {
       if (options.category && document.category !== options.category) return false;
       if (options.kind && document.kind !== options.kind) return false;
       if (options.applicableOnly) {
@@ -184,6 +205,7 @@ export class KnowledgeService {
       const haystack = `${document.title} ${document.summary ?? ""} ${document.access.allowedPositionNames.join(" ")}`.toLocaleLowerCase("zh-CN");
       return haystack.includes(keyword);
     });
+    return options.limit ? filtered.slice(0, options.limit) : filtered;
   }
 
   /** 条目详情：只要读得到，就能看到版本历史与适用范围（用于信息库详情页）。 */
@@ -251,10 +273,10 @@ export class KnowledgeService {
     return { document, version, fileName: version.fileName, mediaType: version.mediaType, sizeBytes: bytes.byteLength, bytes, contentDigest: version.contentDigest };
   }
 
-  /**
-   * 文件型条目的发布/追加版本（E-161）。
-   *
-   * 顺序很重要：**先写对象存储拿引用，再写库；写库失败则尽力删除刚存的对象**——
+/**
+ * 文件型条目的发布/追加版本（E-161）。
+ *
+ * 顺序很重要：**先写对象存储拿引用，再写库；写库失败则尽力删除刚存的对象**——
    * 宁可留下"孤儿对象"（可由运维按摘要回收）也不能留下"库里有版本、字节却不存在"的坏数据。
    * 文件型条目**不产生知识条目**：它没有正文可切块，也就不会被 Agent 检索到（将来做文本抽取再补）。
    */
@@ -506,6 +528,80 @@ export class KnowledgeService {
       });
     }
     return citations;
+  }
+
+  /**
+   * 读取文本型条目的正文（E-165）——供 Agent 的只读工具使用。
+   *
+   * 为什么单独一个方法而不是让工具自己拼：**"读不到"和"读到了但是空"必须区分开**，
+   * 否则模型会把"这份文件没有正文"编造成"文件内容是空的/没有相关规定"。
+   * 因此返回值是三态而不是一段字符串：
+   *
+   * - `ok`：有正文；`truncated` 为真时**必须**同时给出 `notice`（截断多少、总共多少字）。
+   * - `unsupported`：条目是文件型，平台目前没有文本抽取能力——明确说"读不到正文、请下载原文件"，
+   *   而不是返回空字符串让模型自己猜。这正是 Codex 里"截断与降级必须显式告知"那条的落地。
+   * - `unavailable`：条目还没生效或已失效；同样显式说明，不给"看起来像没内容"的空结果。
+   *
+   * 越权与不存在仍然统一抛 `DOCUMENT_NOT_FOUND`（不泄露存在性），与检索/下载一致。
+   * 每次调用都会在访问账本里留一行（`read_content`），包括失败的那次。
+   */
+  async readTextDocument(context: RequestContext, documentId: string, options: { maxChars?: number; actor?: ActorApplicability; byAgent?: boolean } = {}): Promise<TextReadResult> {
+    const document = await this.repository.getDocument(context.tenantId, documentId);
+    const byAgent = options.byAgent ?? false;
+    const decision = document ? readDecision(context, document, byAgent, options.actor) : null;
+    const agentDenied = Boolean(byAgent && document && !document.access.agentIndexingAllowed);
+    const settle = await this.openFileAudit({
+      context, action: "read_content", domain: "library", targetId: documentId,
+      decision: decision?.decision ?? "deny",
+      reasonCode: !document ? "DOCUMENT_NOT_FOUND" : agentDenied ? "AGENT_INDEXING_DISALLOWED" : decision?.decision === "deny" ? decision.reason : undefined,
+      actorType: byAgent ? "agent" : "user",
+      detail: { via: "read_text" },
+    });
+    if (!document || !decision || agentDenied || decision.decision === "deny") {
+      await settle("failed");
+      throw new Error("DOCUMENT_NOT_FOUND");
+    }
+    const meta = {
+      documentId: document.id, title: document.title, kind: document.kind, category: document.category,
+      classification: document.classification, currentVersion: document.currentVersion,
+    };
+    if (document.kind === "file") {
+      const version = await this.repository.getDocumentVersion(context.tenantId, documentId, document.currentVersion);
+      await settle("succeeded", { extraction: "not_supported", kind: "file" });
+      return {
+        status: "unsupported", reason: "FILE_KIND_HAS_NO_TEXT", ...meta,
+        fileName: version?.fileName, mediaType: version?.mediaType, sizeBytes: version?.sizeBytes,
+        notice: "这是文件型条目（原件存在企业文件存储里），平台当前没有文本抽取能力，因此给不出正文。需要内容时请下载原文件查看，不要根据标题猜测内容。",
+      };
+    }
+    const version = await this.repository.getDocumentVersion(context.tenantId, documentId, document.currentVersion);
+    if (!version) {
+      await settle("failed", { error: "DOCUMENT_NOT_FOUND" });
+      throw new Error("DOCUMENT_NOT_FOUND");
+    }
+    const now = this.now();
+    if (!versionIsEffective(version, now)) {
+      await settle("succeeded", { outcome: "not_effective" });
+      return {
+        status: "unavailable", reason: "DOCUMENT_NOT_EFFECTIVE", ...meta,
+        effectiveAt: version.effectiveAt, expiresAt: version.expiresAt,
+        notice: `该版本当前不是有效版本（生效时间 ${version.effectiveAt}${version.expiresAt ? `，失效时间 ${version.expiresAt}` : ""}），不能作为现行依据引用。`,
+      };
+    }
+    const content = version.content ?? "";
+    const maxChars = Math.min(Math.max(options.maxChars ?? 6_000, 200), 20_000);
+    const truncated = content.length > maxChars;
+    await settle("succeeded", { version: version.version, totalChars: content.length, truncated });
+    return {
+      status: "ok", ...meta, version: version.version, sourceRef: version.sourceRef,
+      effectiveAt: version.effectiveAt, expiresAt: version.expiresAt, contentDigest: version.contentDigest,
+      text: truncated ? content.slice(0, maxChars) : content,
+      totalChars: content.length, truncated,
+      notice: truncated
+        ? `正文共 ${content.length} 字，这里只返回了前 ${maxChars} 字（已截断）；引用时请说明这是节选，需要完整内容请下载原文。`
+        : undefined,
+      untrustedContent: true,
+    };
   }
 
   /** 只读版本历史（供任务/会议引用场景）；信息库详情页请用 `describeDocument`。 */
