@@ -140,6 +140,48 @@ export class KnowledgeService {
   ) {}
 
   /**
+   * 租户配额上限（E-169）。`undefined` = 不限制。
+   *
+   * 为什么用 setter 而不是再加一个位置参数：`KnowledgeService` 的构造签名已经被大量测试与运行时
+   * 按位置传参，再加一个参数会让"第 6 个参数是什么"变成每个调用点都要核对的事；
+   * 配额是**可选能力**，用 setter 表达"没配就不管"比塞一个 `undefined` 更不容易写错。
+   */
+  private quotaBytes: number | undefined;
+  withQuotaBytes(quotaBytes: number | undefined): this {
+    this.quotaBytes = quotaBytes;
+    return this;
+  }
+
+  /**
+   * 租户剩余配额：`quotaBytes - 已用 + allowanceBytes`。
+   *
+   * 配额只按**文件字节**算（不数文本正文），因为文本条目不占对象存储。
+   * 未配置上限时返回 `undefined`（"不限制"），内核里 `undefined` 会跳过这条规则——
+   * 保持"没配就不管"而不是"没配就当成配额为 0"（后者会让所有上传都失败，是最糟的失败方向）。
+   *
+   * `allowanceBytes`：本次操作会**释放**的已计字节（例如草稿晋升时，那批字节会从草稿池挪到正式条目池）。
+   * 内容寻址下晋升并不复制字节（E-166 已验证 `storage_ref` 相同），若不减去它就会把同一份字节数两遍，
+   * 在配额刚好卡在边界时造成一次**虚假拒绝**——那是最难排查的一类失败（看起来"明明还有空间"）。
+   */
+  private async quotaRemaining(tenantId: string, allowanceBytes = 0): Promise<number | undefined> {
+    if (this.quotaBytes === undefined) return undefined;
+    const used = await this.repository.sumStorageBytes(tenantId);
+    return Math.max(0, this.quotaBytes - used + allowanceBytes);
+  }
+
+  /** 配额用量（给人看的：已用 / 上限 / 剩余）。 */
+  async quotaUsage(context: RequestContext): Promise<{ usedBytes: number; quotaBytes: number | null; remainingBytes: number | null }> {
+    const used = await this.sumStorageBytes(context.tenantId);
+    if (this.quotaBytes === undefined) return { usedBytes: used, quotaBytes: null, remainingBytes: null };
+    return { usedBytes: used, quotaBytes: this.quotaBytes, remainingBytes: Math.max(0, this.quotaBytes - used) };
+  }
+
+  /** 已占用的文件字节（草稿服务算租户总用量时要用，与草稿区那一份相加）。 */
+  async sumStorageBytes(tenantId: string): Promise<number> {
+    return this.repository.sumStorageBytes(tenantId);
+  }
+
+  /**
    * 打开一条访问账本记录（E-164）——**先记裁决、后执行动作**。
    *
    * 顺序是安全语义，不是实现细节：如果先执行再记账，一旦记账失败就会留下"文件被动过、账本上没有"
@@ -298,6 +340,11 @@ export class KnowledgeService {
     fileName: string;
     mediaType: string;
     bytes: Uint8Array;
+    /**
+     * 本次会释放的已计字节（E-169）：草稿晋升时那批字节从草稿池挪到正式条目池，
+     * 内容寻址下并不复制，不减去它就会把同一份字节数两遍。
+     */
+    quotaAllowanceBytes?: number;
   }): Promise<{ document: Document; version: DocumentVersion }> {
     if (!this.files) throw new Error("FILE_STORAGE_NOT_CONFIGURED");
     this.assertFileAllowed(input);
@@ -306,7 +353,11 @@ export class KnowledgeService {
     if (current && current.kind !== "file") throw new Error("DOCUMENT_KIND_MISMATCH");
     // 条目 id 在这里就定下来（落库前）：门禁判定与访问账本都要用它，新建条目的账本行才能按 id 查到。
     const documentId = current?.id ?? randomUUID();
-    const decision = this.authorizeWrite(context, documentId, current, input);
+    // 配额判定需要知道"这次要写多少字节"，所以文件型必须把大小与类型带进门禁。
+    const decision = await this.authorizeWrite(context, documentId, current, {
+      ...input, sizeBytes: input.bytes.byteLength, mediaType: input.mediaType,
+      quotaAllowanceBytes: input.quotaAllowanceBytes,
+    });
     const settle = await this.openFileAudit({
       context, action: "publish", domain: "library", targetId: documentId,
       decision: decision.decision, reasonCode: decision.decision === "deny" ? decision.reason : undefined,
@@ -375,19 +426,32 @@ export class KnowledgeService {
    * `documentId` 由调用方**先生成**再传进来（而不是事后补）：账本行要按条目 id 可查，
    * 而新建条目的 id 在落库前就已经确定了——若先记 "new" 再回填，账本上这条创建记录就永远查不到。
    */
-  private authorizeWrite(context: RequestContext, documentId: string, current: Document | null, input: {
+  private async authorizeWrite(context: RequestContext, documentId: string, current: Document | null, input: {
     classification: Document["classification"];
     allowedUserIds?: string[];
     allowedRoleCodes?: string[];
     projectIds?: string[];
     allowedOrgUnitIds?: string[];
     allowedPositionNames?: string[];
-  }, byAgent = false): FileDecision {
+    /** 本次要写入的字节大小（仅文件型有）：配额判定需要它。 */
+    sizeBytes?: number;
+    mediaType?: string;
+    /** 本次会释放的已计字节（草稿晋升：字节从草稿池挪到正式条目池，不复制）。 */
+    quotaAllowanceBytes?: number;
+  }, byAgent = false): Promise<FileDecision> {
     return decideFileAccess({
       context, action: "publish", byAgent,
+      limits: {
+        maxBytes: this.fileLimits.maxBytes,
+        allowedMediaTypes: this.fileLimits.allowedMediaTypes,
+        // 配额只对"真的要写字节"的动作有意义；读与授权预检不需要查用量。
+        quotaRemainingBytes: input.sizeBytes === undefined ? undefined : await this.quotaRemaining(context.tenantId, input.quotaAllowanceBytes ?? 0),
+      },
       ref: {
         domain: "library", tenantId: context.tenantId, id: documentId, version: (current?.currentVersion ?? 0) + 1,
         existing: Boolean(current),
+        mediaType: input.mediaType,
+        sizeBytes: input.sizeBytes,
         classification: input.classification,
         scope: {
           allowedUserIds: input.allowedUserIds ?? current?.access.allowedUserIds ?? [],
@@ -439,7 +503,8 @@ export class KnowledgeService {
     if (input.documentId && !current) throw new Error("DOCUMENT_NOT_FOUND");
     if (current && current.kind !== "text") throw new Error("DOCUMENT_KIND_MISMATCH");
     const documentId = current?.id ?? randomUUID();
-    const decision = this.authorizeWrite(context, documentId, current, input);
+    // 文本条目不占对象存储字节，因此不参与配额判定（不传 sizeBytes）。
+    const decision = await this.authorizeWrite(context, documentId, current, input);
     const settle = await this.openFileAudit({
       context, action: "publish", domain: "library", targetId: documentId,
       decision: decision.decision, reasonCode: decision.decision === "deny" ? decision.reason : undefined,

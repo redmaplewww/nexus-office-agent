@@ -64,6 +64,10 @@ const errorRules: ErrorRule[] = [
   // 企业信息库（E-161）：上传/下载相关的错误必须排在通用规则之前，否则 "_REQUIRED" 会被误判成状态冲突。
   { match: codes(["DOCUMENT_FILE_REQUIRED", "DOCUMENT_UPLOAD_REQUIRES_MULTIPART", "DOCUMENT_FILE_TYPE_NOT_ALLOWED", "DOCUMENT_FILE_NAME_INVALID", "DOCUMENT_VERSION_INVALID", "DOCUMENT_CONTENT_REQUIRED", "DOCUMENT_EFFECTIVE_TIME_INVALID", "DOCUMENT_EXPIRY_INVALID", "FILE_EMPTY"]), status: 422, message: "文件或条目内容不符合约束：请检查必填字段、文件类型、版本号与生效/失效时间。" },
   { match: codes(["DOCUMENT_FILE_TOO_LARGE"]), status: 413, message: "文件超过单文件 25MB 上限；请压缩后再上传，或把大文件放在企业网盘并在条目里登记引用。" },
+  // 配额（E-169）：与"单文件超限"分开——单文件是"这一份太大"（压缩即可），
+  // 配额是"整个租户装不下了"（要归档或清理历史版本），两者的可执行建议不同。
+  { match: codes(["FILE_QUOTA_EXCEEDED", "DRAFT_DENIED:FILE_QUOTA_EXCEEDED"]), status: 413, code: "FILE_QUOTA_EXCEEDED", message: "租户文件配额不足（默认 5GB）：请先归档或清理历史版本/过期草稿，再上传新文件。" },
+  { match: codes(["DRAFT_DENIED:FILE_SIZE_LIMIT_EXCEEDED"]), status: 413, message: "文件超过单文件 25MB 上限；请压缩后再上传，或把大文件放在企业网盘并在条目里登记引用。" },
   { match: codes(["FILE_STORAGE_NOT_CONFIGURED", "FILE_STORAGE_MEMORY_FORBIDDEN_IN_PRODUCTION"]), status: 503, message: "文件存储尚未配置（生产环境必须显式设置存储根目录），系统已安全关闭文件上传与下载。" },
   { match: codes(["FILE_OBJECT_NOT_FOUND", "FILE_OBJECT_CORRUPTED", "FILE_STORAGE_REF_INVALID", "DOCUMENT_FILE_UNAVAILABLE"]), status: 500, message: "文件字节不可用（缺失或摘要不匹配），已拒绝返回内容；请联系管理员核查存储与备份。" },
   { match: codes(["DOCUMENT_KIND_MISMATCH"]), status: 409, message: "文本型知识与文件型条目的版本不能混用：请在该条目对应类型的入口追加版本。" },

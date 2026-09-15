@@ -25,6 +25,8 @@ class FakeSupervisorBackend implements PiSandboxSupervisorBackend {
   readonly kind = "firecracker" as const;
   readonly sandboxes = new Map<string, PiSandbox>();
   limits?: PiSandboxLimits;
+  writeOptions?: { expectedDigest?: string; expectedVersion?: number };
+  patchOptions?: { expectedDigest?: string; expectedVersion?: number };
 
   async readiness(): Promise<{ ready: true } | { ready: false; code: string }> { return { ready: true }; }
 
@@ -48,8 +50,8 @@ class FakeSupervisorBackend implements PiSandboxSupervisorBackend {
   async applyNetworkPolicy(sandbox: PiSandbox, policy: PiCompiledEgressPolicy): Promise<void> { void sandbox; void policy; }
   async read(sandbox: PiSandbox, path: string): Promise<PiSandboxFile> { void sandbox; return { path, content: "ok", digest: "digest" }; }
   async list(): Promise<string[]> { return ["src"]; }
-  async write(sandbox: PiSandbox, path: string, content: string): Promise<PiSandboxFile> { return { path, content, digest: "digest" }; }
-  async applyPatch(sandbox: PiSandbox, path: string, _oldText: string, newText: string): Promise<PiSandboxFile> { return { path, content: newText, digest: "digest" }; }
+  async write(sandbox: PiSandbox, path: string, content: string, options?: { expectedDigest?: string; expectedVersion?: number }): Promise<PiSandboxFile> { this.writeOptions = options; return { path, content, digest: "digest" }; }
+  async applyPatch(sandbox: PiSandbox, path: string, _oldText: string, newText: string, options?: { expectedDigest?: string; expectedVersion?: number }): Promise<PiSandboxFile> { this.patchOptions = options; return { path, content: newText, digest: "digest" }; }
   async run(): Promise<PiSandboxResult> { return { ok: true, output: "ok", exitCode: 0 }; }
   async snapshot(): Promise<{ files: PiSandboxFile[]; diff: string; digest: string }> { return { files: [], diff: "", digest: "digest" }; }
   async collectUsage(): Promise<PiSandboxUsage> { return { cpuMillis: 1, memoryBytesPeak: 1, pidsPeak: 1, diskBytes: 1, outputBytes: 1, collectedAt: now.toISOString() }; }
@@ -126,6 +128,14 @@ describe("Pi sandbox supervisor", () => {
     expect(created.sandbox).toMatchObject({ id: "sandbox-a", workspaceId: "workspace-a", provider: "firecracker" });
 
     const operationToken = issuer.issue(scopeFor(spec, "sandbox-a"), now);
+    const writeResponse = await fetch(`${baseUrl}/v1/sandboxes/sandbox-a/write`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${operationToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ path: "a.txt", content: "x", expectedDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", expectedVersion: 2 }),
+    });
+    expect(writeResponse.status).toBe(200);
+    expect(backend.writeOptions).toEqual({ expectedDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", expectedVersion: 2 });
+
     const limitsResponse = await fetch(`${baseUrl}/v1/sandboxes/sandbox-a/limits`, {
       method: "POST",
       headers: { authorization: `Bearer ${operationToken}`, "content-type": "application/json" },

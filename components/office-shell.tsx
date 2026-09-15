@@ -13,6 +13,7 @@ import {
   Code2,
   Command,
   FileCheck2,
+  FileText,
   Gauge,
   GitBranch,
   GitCommitHorizontal,
@@ -28,6 +29,7 @@ import {
   Network,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   RefreshCw,
   Search,
   Send,
@@ -58,7 +60,7 @@ import { PiGovernanceConsole } from "@/components/pi-governance-console";
 import { PiOperationsConsole } from "@/components/pi-operations-console";
 import { AgentDevelopmentWorkflow } from "@/components/agent-development-workflow";
 import { ProposalAmendEditor } from "@/components/proposal-amend-editor";
-import { useNotificationBadge } from "@/components/workspace-client";
+import { useNotificationBadge, type ChatAttachment } from "@/components/workspace-client";
 
 type NavItem = { id: string; label: string; icon: LucideIcon };
 type WorkspaceProject = {
@@ -123,10 +125,14 @@ type AgentMessage = {
   proposal?: AgentProposal;
   job?: AgentJob;
   routing?: { skills: string[]; tools: string[] };
+  /** E-168：这条消息附了哪些文件（引用，不含字节）。 */
+  attachments?: ChatAttachmentChip[];
   /** P5：这条回复是失败提示，可一键重试（retryOf 保存原始请求内容）。 */
   failed?: boolean;
   retryOf?: string;
 };
+/** 对话内附件（E-168）：上传后先进草稿区，消息里带的是这份引用（与持久化消息同形状）。 */
+type ChatAttachmentChip = ChatAttachment;
 type PrimaryConversationWorkspace = {
   conversation: { id: string };
   messages: Array<{
@@ -135,6 +141,7 @@ type PrimaryConversationWorkspace = {
     runId?: string;
     citations: AgentCitation[];
     route: { skills: string[]; tools: string[] };
+    attachments?: ChatAttachmentChip[];
   }>;
 };
 
@@ -175,6 +182,14 @@ const jobStatusCopy: Record<AgentJob["status"], string> = {
   compensated: "已补偿",
 };
 const terminalJobStatuses = new Set<AgentJob["status"]>(["succeeded", "failed", "unknown", "dead_letter", "cancelled", "compensated"]);
+
+/** 附件大小（E-168）：附件条上只给一眼能看懂的体量，精确字节数在 title 里。 */
+function formatAttachmentSize(bytes?: number): string {
+  if (!bytes) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
 
 function subscribeToDesktopViewport(callback: () => void) {
   const media = window.matchMedia("(min-width: 761px)");
@@ -276,8 +291,12 @@ export function OfficeShell() {
   const [amendDraftOpen, setAmendDraftOpen] = useState(false);
   const [amendDraftBusy, setAmendDraftBusy] = useState(false);
   const [amendTarget, setAmendTarget] = useState<{ proposal: AgentProposal; inputJson: string; toolLabel: string } | null>(null);
+  /** E-168：本条消息待发送的附件（已上传到草稿区，只等随消息发出）。 */
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachmentChip[]>([]);
+  const [attaching, setAttaching] = useState(false);
   const [developmentIdentities, setDevelopmentIdentities] = useState<Array<{ key: string; actorId: string; displayName: string; roles: string[] }>>([]);
-  const [switchingIdentity, setSwitchingIdentity] = useState(false);  const [bootstrap, setBootstrap] = useState<WorkspaceBootstrap | null>(null);
+  const [switchingIdentity, setSwitchingIdentity] = useState(false);
+  const [bootstrap, setBootstrap] = useState<WorkspaceBootstrap | null>(null);
   const [bootstrapLoading, setBootstrapLoading] = useState(true);
   const [bootstrapError, setBootstrapError] = useState("");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -366,6 +385,8 @@ export function OfficeShell() {
           runId: message.runId,
           citations: message.citations,
           routing: message.route,
+          // E-168：重开对话时把"当时附了哪份文件"一起还原（引用快照，不含字节）。
+          attachments: message.attachments ?? [],
         })),
       ))
       .catch(() => undefined);
@@ -435,7 +456,9 @@ export function OfficeShell() {
 
   async function sendAgentMessage(message: string) {
     if (!primaryConversationId) { showNotice("主工作对话仍在建立，请稍后再发送"); return; }
-    setMessages((current) => [...current, { role: "user", content: message }]);
+    const outgoing = pendingAttachments;
+    setMessages((current) => [...current, { role: "user", content: message, attachments: outgoing }]);
+    setPendingAttachments([]);
     setIsThinking(true);
     setAgentStage("正在理解你的要求…");
     setAgentDraft("");
@@ -445,6 +468,8 @@ export function OfficeShell() {
         conversationId: primaryConversationId,
         contextRefs: selectedProjectId ? [`project:${selectedProjectId}`] : [],
         clientRequestId: crypto.randomUUID(),
+        // 附件只传**引用**：字节已经在草稿区，服务端运行时会重新过门禁决定能不能把正文给模型。
+        attachments: outgoing.length ? outgoing.map(({ domain, id, name, mediaType, sizeBytes, digest }) => ({ domain, id, name, mediaType, sizeBytes, digest })) : undefined,
       }, setAgentStage, (text) => setAgentDraft((current) => current + text));
       const run = outcome.run;
       setMessages((current) => [...current, {
@@ -477,6 +502,34 @@ export function OfficeShell() {
     if (!message || isThinking) return;
     setQuery("");
     await sendAgentMessage(message);
+  }
+
+  /**
+   * 附件上传（E-168）：字节进**草稿区**（只有自己可见、7 天清理、不进检索），
+   * 拿到引用后才允许随消息发出去。这里不做"直接塞进模型"的事——能不能读由运行时的门禁判定。
+   */
+  async function attachFile(file: File) {
+    if (pendingAttachments.length >= 5) { showNotice("一条消息最多附 5 份文件"); return; }
+    setAttaching(true);
+    try {
+      const form = new FormData();
+      form.set("file", file);
+      form.set("title", file.name.slice(0, 180));
+      form.set("category", "record");
+      form.set("classification", "internal");
+      const data = await readApi<{ draft: { id: string; fileName?: string; mediaType?: string; sizeBytes?: number; contentDigest: string } }>(
+        "/api/v1/knowledge/drafts/files", { method: "POST", body: form },
+      );
+      setPendingAttachments((current) => [...current, {
+        domain: "draft", id: data.draft.id, name: data.draft.fileName ?? file.name,
+        mediaType: data.draft.mediaType ?? file.type, sizeBytes: data.draft.sizeBytes ?? file.size, digest: data.draft.contentDigest,
+      }]);
+      showNotice(`已附上「${file.name}」（先存进草稿区，发送后 Agent 会在权限内读取）`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "附件上传失败");
+    } finally {
+      setAttaching(false);
+    }
   }
 
   async function retryAgentMessage(message: string) {
@@ -609,6 +662,10 @@ export function OfficeShell() {
         agentStage={agentStage}
         agentDraft={agentDraft}
         onRetryMessage={(message) => void retryAgentMessage(message)}
+        pendingAttachments={pendingAttachments}
+        attaching={attaching}
+        onAttachFile={(file) => void attachFile(file)}
+        onRemoveAttachment={(id) => setPendingAttachments((current) => current.filter((item) => item.id !== id))}
       />
     </>,
     coding: () => <PiCodingWorkbench workspaceId={selectedProjectId} onNotice={showNotice} />,
@@ -697,6 +754,11 @@ export function OfficeShell() {
             {message.role === "assistant" ? <span className="message-avatar"><Bot size={15} /></span> : null}
             <div>
               {message.role === "assistant" ? <span className="message-layer">{message.job ? "执行状态" : message.proposal ? "待确认提案" : message.citations?.length ? "有依据回答" : "Agent 回答"}</span> : null}
+              {message.attachments?.length ? <div className="message-attachments" data-message-attachments={message.attachments.length}>
+                {message.attachments.map((attachment) => <span key={attachment.id} title={`${attachment.mediaType} · sha256 ${attachment.digest.slice(0, 12)}…`}>
+                  <Paperclip size={11} />{attachment.name}<small>{formatAttachmentSize(attachment.sizeBytes)}</small>
+                </span>)}
+              </div> : null}
               <p>{message.content}</p>
               {message.citations?.length ? <div className="message-citations"><span><ShieldCheck size={11} />可核验依据</span>{message.citations.slice(0, 4).map((citation, citationIndex) => <details key={citation.id}><summary><b>[{citationIndex + 1}]</b>{citation.label}</summary><small>{citation.excerpt}</small></details>)}</div> : null}
               {message.proposal ? <div className="agent-proposal-card"><div><span>R{message.proposal.riskLevel} · 需要人工确认</span><b>{new Date(message.proposal.expiresAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 前有效</b></div><strong>Agent 操作提案</strong><small>{message.proposal.preview}</small><footer><button disabled={amendDraftBusy} onClick={() => void openAmendDraft(message.proposal!)}>修正草稿<ArrowRight size={12} /></button><button disabled={confirmingProposal === message.proposal.id} onClick={() => void confirmAgentProposal(message.proposal!)}>{confirmingProposal === message.proposal.id ? "正在重新校验…" : "确认并排队"}<ArrowRight size={12} /></button></footer></div> : null}
@@ -706,7 +768,24 @@ export function OfficeShell() {
           {isThinking ? <div className="message assistant"><span className="message-avatar"><Bot size={15} /></span><div className="thinking"><i /><i /><i /></div></div> : null}
         </div>
         <div className="prompt-suggestions">{["总结当前项目未闭环风险", "列出缺少证据的行动项", "准备项目复盘提纲"].map((text) => <button key={text} disabled={!selectedProjectId} onClick={() => setQuery(text)}>{text}</button>)}</div>
-        <form className="agent-composer" onSubmit={askAgent}><textarea value={query} onChange={(event) => setQuery(event.target.value)} placeholder="提问，或要求 Agent 准备一项管理动作…" rows={3} /><div><span>AI 可能出错；关键写入需确认与结果回执</span><button type="submit" className="send-button" disabled={!query.trim() || isThinking} aria-label="发送"><Send size={16} /></button></div></form>
+        <form className="agent-composer" onSubmit={askAgent}>
+          {pendingAttachments.length ? <div className="composer-attachments" id="composer-attachments">
+            {pendingAttachments.map((attachment) => <span key={attachment.id} data-attachment-id={attachment.id}>
+              <FileText size={12} />{attachment.name}<small>{formatAttachmentSize(attachment.sizeBytes)}</small>
+              <button type="button" aria-label={`移除附件 ${attachment.name}`} onClick={() => setPendingAttachments((current) => current.filter((item) => item.id !== attachment.id))}>×</button>
+            </span>)}
+            <em>附件先存进草稿区（只有你可见、7 天后清理）；发送后 Agent 会在你的权限内读取，读不到会明说。</em>
+          </div> : null}
+          <textarea value={query} onChange={(event) => setQuery(event.target.value)} placeholder="提问，或要求 Agent 准备一项管理动作…" rows={3} />
+          <div>
+            <label className="composer-attach" aria-label="附加文件">
+              <Paperclip size={15} />
+              <input type="file" id="composer-attach-input" disabled={attaching || isThinking} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void attachFile(file); }} />
+            </label>
+            <span>{attaching ? "附件上传中…" : "AI 可能出错；关键写入需确认与结果回执"}</span>
+            <button type="submit" className="send-button" disabled={!query.trim() || isThinking} aria-label="发送"><Send size={16} /></button>
+          </div>
+        </form>
       </aside> : null}
 
       {searchOpen ? <div className="command-layer" role="dialog" aria-modal="true" aria-label="全局搜索"><button className="command-scrim" aria-label="关闭搜索" onClick={() => setSearchOpen(false)} /><div className="command-box"><div className="command-input"><Search size={19} /><input autoFocus value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="搜索已授权项目…" /><kbd>ESC</kbd></div><p>{filteredProjects.length ? "可访问项目" : "没有匹配的可访问项目"}</p>{filteredProjects.map((project) => <button key={project.id} onClick={() => { setSelectedProjectId(project.id); chooseNav("projects"); setSearchOpen(false); setSearchTerm(""); }}><BriefcaseBusiness size={17} /><span><strong>{project.name}</strong><small>{project.code} · {project.health} · {project.targetEndAt}</small></span><ArrowRight size={15} /></button>)}<button onClick={() => { setSearchOpen(false); chooseNav("command"); setQuery("总结当前项目未闭环风险，并区分事实与推断"); }} disabled={!selectedProjectId}><WandSparkles size={17} /><span><strong>让 Agent 分析当前项目</strong><small>只使用当前身份可见上下文</small></span><ArrowRight size={15} /></button></div></div> : null}

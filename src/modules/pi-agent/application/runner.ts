@@ -15,6 +15,7 @@ import type {
 import { verifyPiRunManifest } from "@/src/modules/pi-agent/application/manifest";
 import { createPiRuntime, type PiRuntimeAdapter } from "@/src/modules/pi-agent/infrastructure/runtime-adapter";
 import type { SandboxOrchestrator } from "@/src/modules/pi-agent/application/sandbox-orchestrator";
+import { createPiWorkspaceFileGateway, type PiWorkspaceFileGateway } from "@/src/modules/pi-agent/application/workspace-file-gateway";
 import type { PiWorkspaceRecord } from "@/src/modules/pi-agent/domain/workspace-contracts";
 import type { PiWorkspaceService } from "@/src/modules/pi-agent/application/workspace-service";
 import { computePiValidationPlanDigest, PiValidationFailedError, PiValidationUnknownError, PiWorkspaceValidationService } from "@/src/modules/pi-agent/application/validation-service";
@@ -55,6 +56,7 @@ export type PiRunnerOptions = {
   heartbeatEventIntervalMs?: number;
   runtimeFactory?: RuntimeFactory;
   sandboxOrchestrator?: SandboxOrchestrator;
+  workspaceFileGatewayFactory?: (input: { context: RequestContext; profile: PiSession["profile"]; sandbox: PiSandbox; orchestrator: SandboxOrchestrator }) => PiWorkspaceFileGateway;
   workspaceService?: PiWorkspaceService;
   validationService?: PiWorkspaceValidationService;
   validationPlanResolver?: PiValidationPlanResolver;
@@ -504,6 +506,10 @@ export class PiRunnerWorker {
         record: session,
         sandbox,
         provider: this.sandboxesProvider,
+        orchestrator: this.options.sandboxOrchestrator,
+        workspaceFileGateway: this.options.sandboxOrchestrator
+          ? (this.options.workspaceFileGatewayFactory?.({ context: manifestContext, profile: session.profile, sandbox, orchestrator: this.options.sandboxOrchestrator }) ?? createPiWorkspaceFileGateway({ context: manifestContext, profile: session.profile, sandbox, orchestrator: this.options.sandboxOrchestrator }))
+          : undefined,
         history,
         resources,
         resourceMaterializer: this.options.resourceMaterializer,

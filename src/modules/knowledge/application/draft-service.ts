@@ -6,13 +6,21 @@ import type {
   FileAccessLogRepository, KnowledgeDraftRepository,
 } from "@/src/modules/knowledge/application/contracts";
 import { decideFileAccess } from "@/src/modules/knowledge/domain/file-access";
-import type { ActorApplicability, KnowledgeService } from "@/src/modules/knowledge/application/service";
 import { DEFAULT_FILE_LIMITS } from "@/src/modules/knowledge/application/service";
+import type { ActorApplicability, KnowledgeService } from "@/src/modules/knowledge/application/service";
 import { fileRefForPromotion, fileRefFromDraft, resolveDraftTtl } from "@/src/modules/knowledge/domain/draft";
 import type { FileDraft, FileDraftStatus } from "@/src/modules/knowledge/domain/draft";
 import type { DocumentCategory, DocumentKind } from "@/src/modules/knowledge/domain/document";
 import { DOCUMENT_CATEGORIES } from "@/src/modules/knowledge/domain/document";
 import type { FileAction, FileDecision, FileScope } from "@/src/modules/knowledge/domain/file-access";
+
+/**
+ * 属于"资源约束"的拒绝码（E-169）：只有这几类由 `quotaDecision` 提前接管。
+ *
+ * 为什么要收窄：`write_draft` 的完整判定里还有租户/权限/适用范围等规则，
+ * 若在配额这一层就把整条裁决接管过去，拒绝码的口径会分成两处。
+ */
+const RESOURCE_DENY_REASONS = ["FILE_SIZE_LIMIT_EXCEEDED", "FILE_QUOTA_EXCEEDED", "FILE_MEDIA_TYPE_NOT_ALLOWED"] as const;
 
 /**
  * E-164：草稿区服务 —— "Agent 能起草，但不能自己定档案" 这条规则的服务端落点。
@@ -44,6 +52,39 @@ export class KnowledgeDraftService {
     private readonly fileLimits: { maxBytes: number; allowedMediaTypes: readonly string[] } = DEFAULT_FILE_LIMITS,
     private readonly accessLog?: FileAccessLogRepository,
   ) {}
+
+  /**
+   * 租户配额上限（E-169）。`undefined` = 不限制（默认）。
+   *
+   * 草稿与正式条目共用同一个租户配额：草稿虽然是临时区，但它同样占着对象存储的字节，
+   * 让草稿绕过配额等于给"占满磁盘"留了一条不受限的口子。
+   */
+  private quotaBytes: number | undefined;
+  withQuotaBytes(quotaBytes: number | undefined): this {
+    this.quotaBytes = quotaBytes;
+    return this;
+  }
+
+  /** 剩余配额：正式条目已用 + 草稿区已用 都要扣（未配置上限时返回 undefined = 不限制）。 */
+  private async quotaRemaining(tenantId: string, allowanceBytes = 0): Promise<number | undefined> {
+    if (this.quotaBytes === undefined) return undefined;
+    const [libraryUsed, draftUsed] = await Promise.all([
+      this.knowledge.sumStorageBytes(tenantId),
+      this.drafts.sumStorageBytes(tenantId),
+    ]);
+    return Math.max(0, this.quotaBytes - libraryUsed - draftUsed + allowanceBytes);
+  }
+
+  /** 配额用量（给人看的：正式条目已用 / 草稿区已用 / 上限 / 剩余）。 */
+  async quotaUsage(context: RequestContext): Promise<{ libraryUsedBytes: number; draftUsedBytes: number; quotaBytes: number | null; remainingBytes: number | null }> {
+    const libraryUsedBytes = await this.knowledge.sumStorageBytes(context.tenantId);
+    const draftUsedBytes = await this.drafts.sumStorageBytes(context.tenantId);
+    if (this.quotaBytes === undefined) return { libraryUsedBytes, draftUsedBytes, quotaBytes: null, remainingBytes: null };
+    return {
+      libraryUsedBytes, draftUsedBytes, quotaBytes: this.quotaBytes,
+      remainingBytes: Math.max(0, this.quotaBytes - libraryUsedBytes - draftUsedBytes),
+    };
+  }
 
   /** 文本草稿：Agent 写纪要、制度草稿、邮件回复等都走这里。 */
   async createTextDraft(context: RequestContext, input: {
@@ -107,7 +148,7 @@ export class KnowledgeDraftService {
     });
     const settle = await this.openAudit(context, draft, "write_draft", input.byAgent, input.applicability, {
       kind: "file", fileName: draft.fileName, mediaType: draft.mediaType, sizeBytes: draft.sizeBytes,
-    });
+    }, await this.quotaDecision(context, draft, input.applicability, input.byAgent));
     // 写对象存储与写库都在 `runSettled` 里：任何一步抛错都会把账本行标成 failed，
     // 并在"本次新建了对象"时把它回收（共享对象留给引用它的记录）。
     const persisted = await this.runSettled(settle, async () => {
@@ -200,6 +241,11 @@ export class KnowledgeDraftService {
       allowedPositionNames: draft.scope.allowedPositionNames,
       agentIndexingAllowed: input.agentIndexingAllowed ?? (draft.kind === "text"),
       effectiveAt: input.effectiveAt, expiresAt: input.expiresAt,
+      /**
+       * 晋升不复制字节（内容寻址，`storage_ref` 相同），因此这批字节只是从草稿池搬到正式条目池。
+       * 把草稿那一份从已用量里扣掉，否则同一份字节会被数两遍——在配额卡边界时会造成虚假拒绝。
+       */
+      quotaAllowanceBytes: draft.kind === "file" ? (draft.sizeBytes ?? 0) : 0,
     };
     const published = await this.runSettled(settle, async () => (draft.kind === "text"
       ? this.knowledge.publish(context, { ...shared, content: draft.content ?? "" })
@@ -257,7 +303,7 @@ export class KnowledgeDraftService {
   private async publishDraftFile(context: RequestContext, draft: FileDraft, shared: {
     title: string; category: DocumentCategory; classification: FileDraft["classification"]; summary?: string; sourceRef?: string;
     allowedUserIds: string[]; allowedRoleCodes: string[]; projectIds: string[]; allowedOrgUnitIds: string[]; allowedPositionNames: string[];
-    agentIndexingAllowed: boolean; effectiveAt?: string; expiresAt?: string;
+    agentIndexingAllowed: boolean; effectiveAt?: string; expiresAt?: string; quotaAllowanceBytes?: number;
   }) {
     if (!this.files || !draft.storageRef || !draft.fileName || !draft.mediaType) throw new Error("DRAFT_FILE_UNAVAILABLE");
     const bytes = await this.files.get(draft.storageRef);
@@ -341,6 +387,31 @@ export class KnowledgeDraftService {
       status: "draft", expiresAt: new Date(createdAt.getTime() + ttlMs).toISOString(),
       createdAt: createdAt.toISOString(), updatedAt: createdAt.toISOString(),
     };
+  }
+
+  /**
+   * 配额/类型/大小这条规则交给内核判（E-169），而不是服务层自己 `throw`。
+   *
+   * 为什么：拒绝必须**先进账本再抛错**（`openAudit` 的职责），而且拒绝码要跟正式条目同口径
+   * （`FILE_QUOTA_EXCEEDED` / `FILE_SIZE_LIMIT_EXCEEDED`）。服务层各写一句 `throw` 会绕开这两件事。
+   *
+   * 返回的裁决通过 `preset` 传给 `openAudit`——即"已经判定过的裁决，不要再判第二遍"。
+   */
+  private async quotaDecision(
+    context: RequestContext, draft: FileDraft, applicability: ActorApplicability | undefined, byAgent: boolean | undefined,
+  ): Promise<FileDecision | undefined> {
+    const quotaRemainingBytes = await this.quotaRemaining(context.tenantId);
+    const decision = decideFileAccess({
+      context, ref: fileRefFromDraft(draft), action: "write_draft", applicability, byAgent, now: this.now(),
+      limits: {
+        maxBytes: this.fileLimits.maxBytes,
+        allowedMediaTypes: this.fileLimits.allowedMediaTypes,
+        quotaRemainingBytes,
+      },
+    });
+    // 只接管"资源约束"这一类拒绝；其余动作/归属等规则留给调用方那一次完整判定，避免语义分叉。
+    if (decision.decision !== "deny") return { decision: "auto", riskLevel: decision.riskLevel };
+    return RESOURCE_DENY_REASONS.includes(decision.reason as (typeof RESOURCE_DENY_REASONS)[number]) ? decision : undefined;
   }
 
   /**

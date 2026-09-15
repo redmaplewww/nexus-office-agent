@@ -52,6 +52,7 @@ type RequestContext = {
 /knowledge/documents /knowledge/documents/files /knowledge/documents/:id
 /knowledge/documents/:id/versions /knowledge/documents/:id/versions/:version/content
 /knowledge/drafts /knowledge/drafts/files /knowledge/drafts/:id /knowledge/drafts/:id/content /knowledge/drafts/:id/promote
+/knowledge/quota
 /process-definitions /process-instances /approvals
 /agent/runs /agent/proposals /confirmations
 /agent/proposals/:id /agent/proposals/:id/confirm /agent/proposals/:id/amend
@@ -112,6 +113,27 @@ Agent 或人产出的"还没成为企业依据"的东西。草稿**只有生成�
 - `POST /api/v1/knowledge/drafts/:id/promote`：**入库**，`{confirmed: boolean, confirmationRef?, agentIndexingAllowed?, effectiveAt?, expiresAt?}`。这是"人工确认"那一下：门禁对目标 `library` 域的判定必然是 `ask`，因此 `confirmed !== true` → `409 DRAFT_CONFIRMATION_REQUIRED`，企业库里不会出现任何条目。成功后返回 `{documentId, version, kind}`，草稿状态置 `promoted` 并留下 `promotedDocumentId`；同一条草稿再入库 → `409`。已作废/已过期的草稿 → `404 DRAFT_NOT_AVAILABLE`。
 
 对应的 Agent 工具（`docs/26` §6）：`knowledge.list_library`（只给元数据）、`knowledge.read_document_text`（截断与"文件型给不出正文"都显式告知）、`knowledge.draft_document`（R1 写草稿）、`knowledge.publish_draft`（R2，`confirmationPolicy: always`——未确认时编排器只生成待确认提案，工具根本不会执行）。
+
+### 文件配额（E-169）
+
+- `GET /api/v1/knowledge/quota`：只读返回本租户的文件用量 `{libraryUsedBytes, draftUsedBytes, usedBytes, quotaBytes, remainingBytes, unlimited}`。
+  正式条目与草稿区**分开列出**：人看到"配额快满了"时要能判断该归档历史版本还是去清过期草稿。
+  未配置上限时 `quotaBytes`/`remainingBytes` 为 `null` 且 `unlimited: true`（显式说"不限制"，不让前端拿 `null` 去猜）。
+  刻意**没有**调整配额的入口——配额由部署配置决定（唯一映射点 `NEXUS_FILE_QUOTA_GB`，默认 5GB，`0` 表示不限制）。
+
+单文件上限 25MB 与租户配额 5GB 是两条独立规则：单文件超限 → `413 DOCUMENT_FILE_TOO_LARGE`（"压缩后再上传"）；
+配额不足 → `413 FILE_QUOTA_EXCEEDED`（"先归档或清理历史版本/过期草稿"）。草稿与正式条目共用同一个池子；
+内容寻址下晋升不复制字节，因此入库时不会把同一份字节数两遍（详见 `docs/26` §8）。
+
+### 对话内附件（E-168）
+
+`POST /api/v1/agent/runs` 的 body 新增可选 `attachments`（最多 5 份）：`{domain: "draft", id, name?, mediaType?, sizeBytes?, digest?}`。
+**只传引用，不传字节**——字节在上一步已落草稿区（`POST /knowledge/drafts/files`），服务端在每次运行时重新过门禁决定
+能不能把正文给模型（引用可以留，权限会变）。文件草稿的字节同样受单文件 25MB 与租户配额约束。
+
+用户消息落库时只存**引用快照**（`0055` 迁移给 `work_conversation_messages` 加 `attachments jsonb`），
+因此重开对话还能看到"当时附了哪份文件"，而正文能不能进模型由每次运行重新判定。附件还会进 `inputDigest`：
+同一条消息附了不同文件必须算出不同摘要。
 
 会议确认转化的决定保存 `sourceMeetingId`，服务端校验来源会议和决定属于同一租户、同一项目；行动项通过 `decisionId` 关联该决定。知识搜索只返回当前已生效且未过期版本，并在引用中返回原始 `sourceRef`、版本定位、有效时间和不泄露 ACL 明细的 `accessBasis`。
 

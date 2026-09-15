@@ -20,6 +20,24 @@ export type WorkConversation = {
   updatedAt: string;
 };
 
+/**
+ * 对话内附件（E-168）：消息携带的**文件引用**（不是字节，也不是正文）。
+ *
+ * `domain` 目前只有 `draft`：人在对话里附一份文件，它先落进草稿区（只有自己可见、7 天后清理、
+ * 不进检索），因此"附件"天生是一个草稿引用。留成判别联合是为了让后续把任务交付物、
+ * 企业库条目也接成附件时不必改消息表的结构。
+ */
+export type WorkMessageAttachment = {
+  domain: "draft";
+  id: string;
+  /** 原始文件名（给人看的）。 */
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  /** sha256：用来核对"当时附的确实是这一份"。 */
+  digest: string;
+};
+
 export type WorkConversationMessage = {
   id: string;
   tenantId: string;
@@ -29,6 +47,8 @@ export type WorkConversationMessage = {
   runId?: string;
   route: { skills: string[]; tools: string[] };
   citations: Array<{ id: string; label: string; excerpt: string; objectType: string }>;
+  /** 这条消息附了哪些文件（只有 user 消息会有）；重开对话时据此还原附件条。 */
+  attachments: WorkMessageAttachment[];
   createdAt: string;
 };
 
@@ -369,8 +389,14 @@ export function createWorkConversation(tenantId: string, ownerId: string, now = 
   return { id: randomUUID(), tenantId, ownerId, title: "主工作对话", status: "active", version: 1, createdAt: timestamp, updatedAt: timestamp };
 }
 
-export function createConversationMessage(input: Omit<WorkConversationMessage, "id" | "createdAt">, now = new Date()): WorkConversationMessage {
-  return { ...input, id: randomUUID(), createdAt: now.toISOString() };
+/**
+ * `attachments` 默认空数组：绝大多数消息没有附件，调用方不该被迫每次都写 `attachments: []`。
+ */
+export function createConversationMessage(
+  input: Omit<WorkConversationMessage, "id" | "createdAt" | "attachments"> & { attachments?: WorkMessageAttachment[] },
+  now = new Date(),
+): WorkConversationMessage {
+  return { ...input, attachments: input.attachments ?? [], id: randomUUID(), createdAt: now.toISOString() };
 }
 
 export function createMissionBundle(input: {

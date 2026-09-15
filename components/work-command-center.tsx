@@ -12,6 +12,7 @@ import {
   ListTodo,
   LoaderCircle,
   MessageCircle,
+  Paperclip,
   Radio,
   RotateCcw,
   Send,
@@ -27,11 +28,15 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   useWorkspace,
+  type ChatAttachment,
   type TaskHandoff,
   type TimelineEvent,
   type WorkspaceNotification,
   type WorkspaceTask as Task,
 } from "@/components/workspace-client";
+
+/** 对话内附件：消息上带的是草稿区的引用（上传后先进草稿区），与持久化消息同形状。 */
+export type CommandAttachment = ChatAttachment;
 
 type Citation = { id: string; label: string; excerpt: string; objectType: string };
 type DisplayMessage = {
@@ -45,12 +50,22 @@ type DisplayMessage = {
   /** P5：失败提示带原始请求内容，便于一键重试。 */
   failed?: boolean;
   retryOf?: string;
+  /** E-168：这条消息附了哪些文件（引用快照，重开对话时来自持久化消息）。 */
+  attachments?: CommandAttachment[];
 };
 
 /** 把"还有几分钟有效"说成人话，而不是让用户对着绝对时间自己算。 */
 function proposalMinutesLeft(expiresAt: string) {
   const minutes = Math.max(0, Math.round((new Date(expiresAt).getTime() - Date.now()) / 60_000));
   return minutes;
+}
+
+/** 附件大小（E-168）：附件条上一眼能看懂的体量。 */
+function formatAttachmentSize(bytes?: number): string {
+  if (!bytes) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 /** P5：纪要拆分接口返回的草稿（只产草稿，不含任何 ID）。 */
@@ -135,6 +150,10 @@ export function WorkCommandCenter({
   agentStage,
   agentDraft,
   onRetryMessage,
+  pendingAttachments = [],
+  attaching = false,
+  onAttachFile,
+  onRemoveAttachment,
 }: {
   messages: DisplayMessage[];
   query: string;
@@ -146,6 +165,11 @@ export function WorkCommandCenter({
   onAmendProposal: (proposal: NonNullable<DisplayMessage["proposal"]>) => void;
   onHydrate: (conversationId: string, messages: DisplayMessage[]) => void;
   onNotice: (message: string) => void;
+  /** E-168：待发送附件与附件动作（状态由外壳持有，这里只负责展示与触发）。 */
+  pendingAttachments?: CommandAttachment[];
+  attaching?: boolean;
+  onAttachFile?: (file: File) => void;
+  onRemoveAttachment?: (id: string) => void;
   /** P4：外部（侧栏铃铛）递增该计数即可把右栏切到通知页签。 */
   notificationRequest?: number;
   /** P5：服务端回报的真实阶段文案（运行中显示，不做假进度）。 */
@@ -240,8 +264,13 @@ export function WorkCommandCenter({
   useEffect(() => {
     if (!workspace || hydrated.current) return;
     hydrated.current = true;
+    /**
+     * E-168：附件引用必须一起还原——"我到底给了它什么"是事后复核 Agent 结论时最先要回答的问题。
+     * 只还原正文会让重开对话的人以为当时是纯口述，而服务端其实还留着那份文件引用。
+     */
     onHydrate(workspace.conversation.id, workspace.messages.filter(({ role }) => role !== "tool").map((item) => ({
       role: item.role as "assistant" | "user", content: item.content, runId: item.runId, citations: item.citations, routing: item.route,
+      attachments: item.attachments ?? [],
     })));
   }, [workspace, onHydrate]);
   useEffect(() => {
@@ -594,6 +623,11 @@ export function WorkCommandCenter({
             {message.role === "assistant" ? <span className="command-message-avatar"><Bot size={16} /></span> : null}
             <div className="command-message-body">
               {message.role === "assistant" ? <div className="command-message-meta"><span>{message.proposal ? "待确认" : message.job ? "执行状态" : "枢纽"}</span></div> : null}
+              {message.attachments?.length ? <div className="message-attachments" data-message-attachments={message.attachments.length}>
+                {message.attachments.map((attachment) => <span key={attachment.id} title={`${attachment.mediaType} · sha256 ${attachment.digest.slice(0, 12)}…`}>
+                  <Paperclip size={11} />{attachment.name}<small>{formatAttachmentSize(attachment.sizeBytes)}</small>
+                </span>)}
+              </div> : null}
               <p>{message.content}</p>
               {message.routing?.tools.length ? <details className="route-proof"><summary>已使用 {message.routing.tools.length} 项办公能力</summary><span>{message.routing.tools.join(" · ")}</span></details> : null}
               {message.citations?.length ? <div className="command-citations"><span><ShieldCheck size={12} />核验依据</span>{message.citations.slice(0, 5).map((citation, citationIndex) => <details key={citation.id}><summary><b>[{citationIndex + 1}]</b>{citation.label}</summary><small>{citation.excerpt}</small></details>)}</div> : null}
@@ -607,8 +641,24 @@ export function WorkCommandCenter({
         </div>
 
         <form className="primary-composer" onSubmit={onSubmit}>
+          {pendingAttachments.length ? <div className="composer-attachments" id="primary-composer-attachments">
+            {pendingAttachments.map((attachment) => <span key={attachment.id} data-attachment-id={attachment.id}>
+              <Paperclip size={12} />{attachment.name}<small>{formatAttachmentSize(attachment.sizeBytes)}</small>
+              {onRemoveAttachment ? <button type="button" aria-label={`移除附件 ${attachment.name}`} onClick={() => onRemoveAttachment(attachment.id)}>×</button> : null}
+            </span>)}
+            <em>附件先存进草稿区（只有你可见、7 天后清理）；发送后 Agent 会在你的权限内读取，读不到会明说。</em>
+          </div> : null}
           <textarea id="primary-work-command" aria-label="说说你要处理什么" value={query} onChange={(event) => onQueryChange(event.target.value)} onKeyDown={handleComposerKeyDown} rows={6} placeholder="输入一件要处理的事…" />
-          <footer><div><small>Enter 发送 · Shift + Enter 换行</small></div><button type="submit" aria-label="发送" disabled={!query.trim() || isThinking}>{isThinking ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></footer>
+          <footer>
+            <div>
+              <label className="composer-attach" aria-label="附加文件">
+                <Paperclip size={16} />
+                <input type="file" id="primary-composer-attach-input" disabled={attaching || isThinking} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file && onAttachFile) onAttachFile(file); }} />
+              </label>
+              <small>{attaching ? "附件上传中…" : "Enter 发送 · Shift + Enter 换行"}</small>
+            </div>
+            <button type="submit" aria-label="发送" disabled={!query.trim() || isThinking}>{isThinking ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button>
+          </footer>
         </form>
       </section>
 

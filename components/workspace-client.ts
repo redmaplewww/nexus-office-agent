@@ -57,7 +57,14 @@ export type WorkspaceNotification = {
   createdAt: string;
   readAt?: string;
 };
-export type PersistedMessage = { id: string; role: "user" | "assistant" | "tool"; content: string; runId?: string; route: { skills: string[]; tools: string[] }; citations: Array<{ id: string; label: string; excerpt: string; objectType: string }>; createdAt: string };
+/**
+ * 对话内附件（E-168）：消息上带的是**引用**，不是字节。
+ *
+ * 字节落在草稿区（只有附它的人可见、7 天后清理、不进检索），这里只留"当时附了哪份文件"的快照：
+ * 引用可以留，权限会变——正文能不能给模型由每次运行的门禁重新判定。
+ */
+export type ChatAttachment = { domain: "draft"; id: string; name: string; mediaType: string; sizeBytes: number; digest: string };
+export type PersistedMessage = { id: string; role: "user" | "assistant" | "tool"; content: string; runId?: string; route: { skills: string[]; tools: string[] }; citations: Array<{ id: string; label: string; excerpt: string; objectType: string }>; attachments?: ChatAttachment[]; createdAt: string };
 export type WorkspaceData = {
   conversation: { id: string; title: string };
   messages: PersistedMessage[];

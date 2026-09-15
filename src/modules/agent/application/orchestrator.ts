@@ -14,6 +14,7 @@ import type { AgentMemoryService } from "@/src/modules/agent-memory/application/
 import type { RequestContext } from "@/src/platform/context/request-context";
 import type { AgentJobControlInput, AgentToolJobInput } from "@/src/platform/workers/contracts";
 import { classifyUntrustedText, classifyUntrustedValue, mostRestrictiveClassification, redactedSensitivePlaceholder, type DataClassification } from "@/src/platform/security/data-classification";
+import type { ChatAttachmentInput, ResolvedChatAttachment } from "@/src/modules/knowledge/application/chat-attachments";
 import { incrementCounter, measureOperation } from "@/src/platform/observability/telemetry";
 
 const SYSTEM_PROMPT = `你是企业统一办公平台的主 Agent。你必须基于当前权限化上下文理解目标，自主选择声明式 Skill，并且只有通过提供的 Tool 才能读取或改变工具覆盖的业务对象。
@@ -141,6 +142,18 @@ export type AgentRunHooks = {
   onDelta?: (delta: AgentAnswerDelta) => void;
 };
 
+/**
+ * 附件解析端口（E-168）。
+ *
+ * 为什么用端口而不是直接依赖 knowledge 模块：agent 模块不该知道"附件存在草稿区、用哪种字节存储"，
+ * 它只要求"给我一份能读的判断"（读到了多少 / 为什么读不到）。具体判定（门禁、摘要校验、访问账本）
+ * 留在 knowledge 侧，运行时把实现注入进来。
+ */
+export type ChatAttachmentPort = {
+  resolve(context: RequestContext, attachments: ChatAttachmentInput[]): Promise<ResolvedChatAttachment[]>;
+  render(attachments: ResolvedChatAttachment[]): string;
+};
+
 export class AgentOrchestrator {
   constructor(
     private readonly store: AgentStore,
@@ -150,9 +163,10 @@ export class AgentOrchestrator {
     private readonly skills: SkillRegistry = createDefaultSkillRegistry(),
     private readonly taskCommand?: TaskCommandService,
     private readonly memory?: AgentMemoryService,
+    private readonly attachments?: ChatAttachmentPort,
   ) {}
 
-  async createRun(context: RequestContext, input: { message: string; contextRefs?: string[]; clientRequestId?: string; conversationId?: string }, hooks?: AgentRunHooks): Promise<AgentRun> {
+  async createRun(context: RequestContext, input: { message: string; contextRefs?: string[]; clientRequestId?: string; conversationId?: string; attachments?: ChatAttachmentInput[] }, hooks?: AgentRunHooks): Promise<AgentRun> {
     // 阶段进度是"尽力而为"的旁路：客户端断开或回调抛错都不能影响本次运行本身。
     const emit = (stage: Omit<AgentStageEvent, "at">) => {
       if (!hooks?.onStage) return;
@@ -178,12 +192,38 @@ export class AgentOrchestrator {
       tenantId: context.tenantId, actorId: context.actorId, sessionId: context.sessionId, channel: context.channel,
       traceId: context.traceId, clientRequestId: input.clientRequestId, conversationId,
       message: persistedMessage, contextRefs: input.contextRefs || [],
+      attachments: input.attachments?.map((attachment) => ({ id: attachment.id, digest: attachment.digest ?? "" })) ?? [],
     });
     run = { ...run, agentProfile: "enterprise-primary-agent", profileVersion: 2, status: "running", startedAt: new Date().toISOString() };
     await this.store.saveRun(run);
     emit({ stage: "classification", label: "正在理解你的要求…" });
+
+    /**
+     * 附件解析（E-168）：在**写消息之前**做，因为消息要带上"这份附件当时是什么"的快照。
+     * 解析失败（端口不可用）不让整条消息失败：退化成"附件读不到"，并在上下文里说清楚。
+     */
+    let resolvedAttachments: ResolvedChatAttachment[] = [];
+    if (input.attachments?.length && this.attachments) {
+      try {
+        resolvedAttachments = await this.attachments.resolve(context, input.attachments);
+      } catch {
+        resolvedAttachments = input.attachments.slice(0, 5).map((attachment) => ({
+          id: attachment.id, domain: "draft" as const, name: attachment.name ?? "附件",
+          mediaType: attachment.mediaType ?? "application/octet-stream", sizeBytes: attachment.sizeBytes ?? 0,
+          digest: attachment.digest ?? "", classification: "internal" as const,
+          contentIncluded: false, contentChars: 0, truncated: false,
+          note: "附件解析暂时不可用；请告诉用户稍后重试，不要假设附件内容。",
+        }));
+      }
+    }
+
     if (conversationId && this.taskCommand) await this.taskCommand.appendMessage(context, {
       conversationId, role: "user", content: persistedMessage, runId: run.id, route: { skills: [], tools: [] }, citations: [],
+      // 消息上只留**引用快照**（不含正文）：重开对话能看到"当时附了哪份文件"，
+      // 而正文能不能进模型由每次运行的门禁重新判定（引用可以留，权限会变）。
+      attachments: resolvedAttachments
+        .filter((attachment) => attachment.digest)
+        .map((attachment) => ({ domain: "draft" as const, id: attachment.id, name: attachment.name, mediaType: attachment.mediaType, sizeBytes: attachment.sizeBytes, digest: attachment.digest })),
     });
 
     if (inputClassification === "restricted") {
@@ -210,6 +250,22 @@ export class AgentOrchestrator {
       await this.store.saveCitations(context.tenantId, run.id, contextPackage.citations);
       const availableTools = filterToolsByIntent(this.tools.available(context), input.message);
       const skillCatalog = this.skills.availableForTools(availableTools.map((tool) => tool.id));
+      /**
+       * 附件说明（E-168）：注入到用户消息里（而不是 system 里），因为它和这条请求一样属于**不可信输入**。
+       * 文本附件的内容已经带截断告知；读不到的附件在 note 里说清楚"读不到、不要猜"。
+       */
+      const attachmentBlock = resolvedAttachments.length && this.attachments ? `${this.attachments.render(resolvedAttachments)}\n\n` : "";
+      /**
+       * 出站分级：附件密级与附件正文一起参与——用户可能把标为"内部"的文件里写着敏感内容，
+       * 这里复用平台既有的 `classifyUntrustedText`，避免附件成为绕过模型策略的旁路。
+       */
+      const attachmentClassification = resolvedAttachments.reduce<DataClassification>(
+        (current, attachment) => mostRestrictiveClassification([
+          current, attachment.classification,
+          attachment.content ? classifyUntrustedText(attachment.content) : "public",
+        ]),
+        "public",
+      );
       const system = [
         SYSTEM_PROMPT,
         `<trusted_actor_context>租户=${context.tenantId}；当前用户=${context.actorId}；渠道=${context.channel}；当前时间=${new Date().toISOString()}；可用权限已由服务端过滤。</trusted_actor_context>`,
@@ -218,7 +274,7 @@ export class AgentOrchestrator {
       ].join("\n");
       const messages: ModelMessage[] = [
         { role: "system", content: system },
-        { role: "user", content: `${contextPackage.summary}\n\n<user_request>${input.message}</user_request>` },
+        { role: "user", content: `${contextPackage.summary}\n\n${attachmentBlock}<user_request>${input.message}</user_request>` },
       ];
       const usedTools: string[] = [];
       const usedSkills = new Set<string>();
@@ -227,7 +283,7 @@ export class AgentOrchestrator {
       const usage = { inputTokens: 0, outputTokens: 0, latencyMs: 0, provider: "", model: "" };
       let lastResponse: ModelResponse | null = null;
       let callCount = 0;
-      let outboundClassification: DataClassification = contextPackage.dataClassification;
+      let outboundClassification: DataClassification = mostRestrictiveClassification([contextPackage.dataClassification, attachmentClassification]);
       let modelPolicyDenied = false;
 
       try {

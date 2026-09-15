@@ -64,6 +64,12 @@ export class InMemoryKnowledgeRepository implements KnowledgeRepository {
       .map((item) => structuredClone(item));
   }
 
+  async sumStorageBytes(tenantId: string): Promise<number> {
+    return [...this.versions.values()]
+      .filter((item) => item.tenantId === tenantId && item.storageRef)
+      .reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0);
+  }
+
   private seed() {
     const content = "客户数据按公开、内部、机密、受限四级管理。受限数据不得进入公共模型。生产数据导出必须由数据负责人和安全负责人共同批准，并保留审计记录。";
     const access = {

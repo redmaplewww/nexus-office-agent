@@ -774,6 +774,23 @@ kbd { display: inline-flex; align-items: center; gap: 2px; padding: 3px 5px; col
 .agent-composer textarea::placeholder { color: var(--ink-faint); }
 .agent-composer > div { display: flex; align-items: center; gap: 7px; padding: 4px 6px 6px; }
 .agent-composer > div span { flex: 1; color: var(--ink-faint); font-size: 7px; }
+/* 对话内附件（E-168）：待发送附件条、消息上的附件条、输入框左侧的回形针。 */
+.composer-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 9px 0; }
+.composer-attachments > span { display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; border: 1px solid color-mix(in oklch, var(--signal), white 55%); border-radius: 7px; background: color-mix(in oklch, var(--signal), white 90%); color: var(--ink); font-size: 8px; font-weight: 700; }
+.composer-attachments > span small { color: var(--ink-faint); font: 600 7px/1 var(--font-mono); }
+.composer-attachments > span button { border: 0; background: transparent; color: var(--ink-faint); font-size: 11px; line-height: 1; cursor: pointer; }
+.composer-attachments > em { flex: 1 0 100%; color: var(--ink-faint); font-size: 7px; font-style: normal; line-height: 1.5; }
+.composer-attach { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 1px solid var(--rule); border-radius: 7px; color: var(--ink-3); cursor: pointer; }
+.composer-attach:hover { border-color: var(--signal); color: var(--signal); }
+.composer-attach input { display: none; }
+.message-attachments { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 6px; }
+.message-attachments span { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border: 1px solid var(--rule); border-radius: 6px; background: var(--paper-muted); color: var(--ink-2); font-size: 8px; font-weight: 700; }
+.message-attachments span small { color: var(--ink-faint); font: 600 7px/1 var(--font-mono); }
+/* 主对话输入区：回形针与提示文字排成一行，附件条在输入框上方。 */
+.primary-composer footer > div { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.primary-composer .composer-attachments { padding: 10px 14px 0; }
+.primary-composer .composer-attachments > span { font-size: 9px; }
+.primary-composer .composer-attach { width: 28px; height: 28px; }
 .composer-tool, .send-button { display: grid; place-items: center; width: 27px; height: 27px; padding: 0; border: 0; border-radius: 6px; cursor: pointer; }
 .composer-tool { color: var(--ink-tertiary); background: transparent; }
 .composer-tool:hover { background: var(--paper-muted); }

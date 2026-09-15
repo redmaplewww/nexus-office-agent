@@ -54,6 +54,13 @@ export class InMemoryKnowledgeDraftRepository implements KnowledgeDraftRepositor
       .map((draft) => structuredClone(draft));
   }
 
+  /** 只数仍是 draft 的行：已晋升草稿的字节由正式条目那边统计（内容寻址下晋升不复制字节）。 */
+  async sumStorageBytes(tenantId: string): Promise<number> {
+    return [...this.drafts.values()]
+      .filter((draft) => draft.tenantId === tenantId && draft.status === "draft" && draft.storageRef)
+      .reduce((sum, draft) => sum + (draft.sizeBytes ?? 0), 0);
+  }
+
   /** 只有 `draft` 状态能转移一次；已晋升的草稿再点一次"入库"必须失败，而不是覆盖 documentId。 */
   private transition(tenantId: string, id: string, patch: Partial<FileDraft>): boolean {
     const draft = this.drafts.get(id);

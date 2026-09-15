@@ -286,7 +286,7 @@ export class TaskCommandService {
     return { projectId: input.projectId, tasks: listed, generatedAt: data.generatedAt };
   }
 
-  async appendMessage(context: RequestContext, input: Omit<WorkConversationMessage, "id" | "tenantId" | "createdAt">) {
+  async appendMessage(context: RequestContext, input: Omit<WorkConversationMessage, "id" | "tenantId" | "createdAt" | "attachments"> & { attachments?: WorkConversationMessage["attachments"] }) {
     if (input.role === "user" && input.conversationId !== (await this.repository.getOrCreatePrimaryConversation(context.tenantId, context.actorId)).id) {
       throw new Error("WORK_CONVERSATION_NOT_FOUND");
     }

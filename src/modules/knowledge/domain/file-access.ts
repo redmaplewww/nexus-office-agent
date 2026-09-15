@@ -150,6 +150,14 @@ export type FileAccessLimits = {
   allowedMediaTypes?: readonly string[];
 };
 
+/**
+ * 每租户默认配额 5GB（E-163 目标里的"单文件 25MB / 每租户 5GB"）。
+ *
+ * 配额本身**不在这里查**：内核是纯函数，不认识仓储；"租户已用多少"由调用方（服务层）
+ * 统计后作为 `limits.quotaRemainingBytes` 传进来。判定仍然只在内核这一处。
+ */
+export const DEFAULT_TENANT_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;
+
 export type ActorApplicability = { orgUnitIds: string[]; positionNames: string[] };
 
 function hasPermission(context: RequestContext, permission: string): boolean {

@@ -4,6 +4,7 @@ import type {
   PiCompiledEgressPolicy,
   PiSandbox,
   PiSandboxFile,
+  PiSandboxMutationOptions,
   PiSandboxResult,
   PiSandboxUsage,
   PiWorkspaceMount,
@@ -34,8 +35,8 @@ export interface PiSandboxGuestAgent {
   applyNetworkPolicy(policy: PiCompiledEgressPolicy): Promise<void>;
   read(path: string): Promise<PiSandboxFile>;
   list(path: string): Promise<string[]>;
-  write(path: string, content: string): Promise<PiSandboxFile>;
-  applyPatch(path: string, oldText: string, newText: string): Promise<PiSandboxFile>;
+  write(path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile>;
+  applyPatch(path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile>;
   run(command: string, signal?: AbortSignal): Promise<PiSandboxResult>;
   snapshot(): Promise<{ files: PiSandboxFile[]; diff: string; digest: string }>;
   collectUsage(): Promise<PiSandboxUsage>;
@@ -164,8 +165,8 @@ export class VsockPiSandboxGuestAgent implements PiSandboxGuestAgent {
   async applyNetworkPolicy(policy: PiCompiledEgressPolicy): Promise<void> { await this.request("networkPolicy", policy); }
   async read(path: string): Promise<PiSandboxFile> { return this.request("read", { path }); }
   async list(path: string): Promise<string[]> { return this.request("list", { path }); }
-  async write(path: string, content: string): Promise<PiSandboxFile> { return this.request("write", { path, content }); }
-  async applyPatch(path: string, oldText: string, newText: string): Promise<PiSandboxFile> { return this.request("patch", { path, oldText, newText }); }
+  async write(path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { return this.request("write", { path, content, ...options }); }
+  async applyPatch(path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { return this.request("patch", { path, oldText, newText, ...options }); }
   async run(command: string, signal?: AbortSignal): Promise<PiSandboxResult> { return this.request("exec", { command }, signal); }
   async snapshot(): Promise<{ files: PiSandboxFile[]; diff: string; digest: string }> { return this.request("snapshot"); }
   async collectUsage(): Promise<PiSandboxUsage> { return this.request("usage"); }

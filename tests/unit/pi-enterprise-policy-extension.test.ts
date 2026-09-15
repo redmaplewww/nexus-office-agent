@@ -152,12 +152,16 @@ describe("Pi enterprise policy extension", () => {
     await expect(pending).rejects.toThrow("PI_APPROVAL_WAIT_ABORTED");
   });
 
-  it("allows R0/R1 reads and writes without approval, while release shell is R3", async () => {
+  it("requires approval for workspace writes and patches", async () => {
     const r = runtime();
-    const coding = await handlerFor({ context: context(), record: session(), runId: "72000000-0000-4000-8000-000000000406", approvalService: r.service, approvalObjectVersions: { project: "v1" } });
-    await coding({ type: "tool_call", toolName: "workspace_read", toolCallId: "tool-6", input: { path: "README.md" } }, {});
-    await coding({ type: "tool_call", toolName: "workspace_write", toolCallId: "tool-7", input: { path: "a.txt", content: "x" } }, {});
-    const release = await handlerFor({ context: context(), record: session("release"), runId: "72000000-0000-4000-8000-000000000407", approvalService: undefined });
-    await expect(release({ type: "tool_call", toolName: "workspace_run", toolCallId: "tool-8", input: { command: "npm publish" } }, {})).rejects.toThrow("PI_APPROVAL_RUNTIME_UNAVAILABLE");
+    const handler = await handlerFor({ context: context(), record: session(), runId: "72000000-0000-4000-8000-000000000409", approvalService: r.service, approvalObjectVersions: { project: "v1" }, pollMs: 5, waitTimeoutMs: 1_000 });
+    const pending = handler({ type: "tool_call", toolName: "workspace_write", toolCallId: "tool-write-r2", input: { path: "a.txt", content: "x" } }, {});
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const approvals = await r.service.list({ ...context(), permissions: ["pi:approval:read"] });
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].riskLevel).toBe("R2");
+    await r.service.recordDecision({ ...context(), actorId: APPROVER, permissions: ["pi:approval:decide:r2"] }, approvals[0].id, { proposalHash: approvals[0].proposalHash, idempotencyKey: "decision-write-r2" });
+    await pending;
   });
+
 });

@@ -113,4 +113,14 @@ export class PostgresKnowledgeRepository implements KnowledgeRepository {
       return rows.map(mapVersion);
     });
   }
+  /**
+   * 已占用字节（E-169）：`coalesce` 是必须的——`SUM` 在没有行时返回 NULL，
+   * 而"配额还剩多少"这个算术里 NULL 会一路传播成"算不出来"，不是"已用 0"。
+   */
+  async sumStorageBytes(tenantId: string) {
+    return this.database.withTenant(tenantId, async (executor) => {
+      const rows = await executor.query("SELECT coalesce(sum(size_bytes),0)::bigint AS total FROM document_versions WHERE tenant_id=$1 AND storage_ref IS NOT NULL", [tenantId]);
+      return Number(rows[0]?.total ?? 0);
+    });
+  }
 }

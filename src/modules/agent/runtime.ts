@@ -2,6 +2,8 @@ import { ManagementContextProvider } from "@/src/modules/agent/application/conte
 import { registerManagementTools } from "@/src/modules/agent/application/management-tools";
 import { registerKnowledgeFileTools } from "@/src/modules/agent/application/knowledge-file-tools";
 import { AgentOrchestrator } from "@/src/modules/agent/application/orchestrator";
+import type { ChatAttachmentPort } from "@/src/modules/agent/application/orchestrator";
+import { createChatAttachmentResolver, renderChatAttachments } from "@/src/modules/knowledge/application/chat-attachments";
 import { InMemoryAgentStore } from "@/src/modules/agent/application/store";
 import type { AgentStore } from "@/src/modules/agent/application/store";
 import { PostgresAgentStore } from "@/src/modules/agent/infrastructure/postgres-agent-store";
@@ -71,6 +73,14 @@ function buildAgentRuntime(): AgentRuntimeBundle {
   const model = createRuntimeModelGateway();
   const taskDraft = new TaskDraftService(model);
   registerTaskDraftTools(tools, taskDraft);
+  /**
+   * 附件端口（E-168）：agent 只依赖"给我一份能读的判断"这个契约，具体判定（草稿区门禁、
+   * 内容摘要校验、访问账本）留在 knowledge 侧。这里从唯一运行时取两个服务并组装。
+   */
+  const attachments: ChatAttachmentPort = {
+    resolve: createChatAttachmentResolver(governanceWorkspace.drafts),
+    render: renderChatAttachments,
+  };
   const orchestrator = new AgentOrchestrator(
     store,
     new ManagementContextProvider(management, taskCommand, memory),
@@ -79,6 +89,7 @@ function buildAgentRuntime(): AgentRuntimeBundle {
     skills,
     taskCommand,
     memory,
+    attachments,
   );
   return { orchestrator, tools, skills, store, taskDraft };
 }

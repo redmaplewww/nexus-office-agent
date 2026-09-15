@@ -15,6 +15,8 @@ import { createPiWorkspaceTools } from "@/src/modules/pi-agent/infrastructure/to
 import { resolvePiModel, type PiModelBinding } from "@/src/modules/pi-agent/infrastructure/model";
 import { EnterpriseResourceLoader } from "@/src/modules/pi-agent/infrastructure/resource-loader";
 import type { ToolGateway } from "@/src/modules/pi-agent/application/tool-gateway";
+import type { SandboxOrchestrator } from "@/src/modules/pi-agent/application/sandbox-orchestrator";
+import type { PiWorkspaceFileGateway } from "@/src/modules/pi-agent/application/workspace-file-gateway";
 import { createPiMcpTools } from "@/src/modules/pi-agent/infrastructure/mcp-tools";
 import { PiApprovalService } from "@/src/modules/pi-agent/application/approval-service";
 import type { PiApprovalObjectVersionReader, PiApprovalObjectVersions, PiApproval } from "@/src/modules/pi-agent/domain/approval-contracts";
@@ -42,6 +44,8 @@ export type PiRuntimeInput = {
   record: PiSession;
   sandbox: PiSandbox;
   provider: PiSandboxProvider;
+  workspaceFileGateway?: PiWorkspaceFileGateway;
+  orchestrator?: SandboxOrchestrator;
   history: PiSessionEvent[];
   resources?: PiResolvedResourceSet;
   toolGateway?: ToolGateway;
@@ -165,7 +169,7 @@ export async function createPiRuntime(input: PiRuntimeInput): Promise<PiRuntimeA
       sessionManager,
       settingsManager,
       tools: profile.allowedTools,
-      customTools: [...createPiWorkspaceTools({ context: input.context, profile: input.record.profile, sandbox: input.sandbox, provider: input.provider }), ...mcpTools],
+      customTools: [...createPiWorkspaceTools({ context: input.context, profile: input.record.profile, sandbox: input.sandbox, gateway: input.workspaceFileGateway, orchestrator: input.orchestrator }), ...mcpTools],
       noTools: "builtin",
     }));
   } catch (error) {

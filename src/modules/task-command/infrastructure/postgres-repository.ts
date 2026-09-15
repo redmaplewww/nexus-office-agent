@@ -13,7 +13,9 @@ const mapConversation = (row: Row): WorkConversation => ({
 });
 const mapMessage = (row: Row): WorkConversationMessage => ({
   id: text(row.id), tenantId: text(row.tenant_id), conversationId: text(row.conversation_id), role: row.role as WorkConversationMessage["role"], content: text(row.content),
-  runId: optionalText(row.run_id), route: json<WorkConversationMessage["route"]>(row.route), citations: json<WorkConversationMessage["citations"]>(row.citations), createdAt: text(row.created_at),
+  runId: optionalText(row.run_id), route: json<WorkConversationMessage["route"]>(row.route), citations: json<WorkConversationMessage["citations"]>(row.citations),
+  // 0055 之前写入的消息没有 attachments 列：读成空数组，而不是让老行把读取路径打崩。
+  attachments: json<WorkConversationMessage["attachments"]>(row.attachments ?? []) ?? [], createdAt: text(row.created_at),
 });
 const mapMission = (row: Row): WorkMission => ({
   id: text(row.id), tenantId: text(row.tenant_id), conversationId: text(row.conversation_id), projectId: optionalText(row.project_id), title: text(row.title), objective: text(row.objective),
@@ -90,9 +92,9 @@ export class PostgresTaskCommandRepository implements TaskCommandRepository {
 
   async appendMessage(value: WorkConversationMessage) {
     await this.database.withTenant(value.tenantId, (db) => db.query(
-      `INSERT INTO work_conversation_messages(id,tenant_id,conversation_id,role,content,run_id,route,citations,created_at)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
-      [value.id,value.tenantId,value.conversationId,value.role,value.content,value.runId ?? null,value.route,value.citations,value.createdAt],
+      `INSERT INTO work_conversation_messages(id,tenant_id,conversation_id,role,content,run_id,route,citations,attachments,created_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+      [value.id,value.tenantId,value.conversationId,value.role,value.content,value.runId ?? null,value.route,value.citations,value.attachments ?? [],value.createdAt],
     ).then(() => undefined));
   }
 

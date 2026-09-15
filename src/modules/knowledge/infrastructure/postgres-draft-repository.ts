@@ -127,4 +127,20 @@ export class PostgresKnowledgeDraftRepository implements KnowledgeDraftRepositor
       return rows.map(mapDraft);
     });
   }
+
+  /**
+   * 草稿区已占用字节（E-169）：只数**仍是 draft** 的行。
+   *
+   * 已晋升的草稿不数——它的字节已经以正式条目的身份被 `document_versions` 统计过了，
+   * 两边都数会把同一份字节算两遍（内容寻址下晋升并不复制字节，见 E-166）。
+   */
+  async sumStorageBytes(tenantId: string): Promise<number> {
+    return this.database.withTenant(tenantId, async (executor) => {
+      const rows = await executor.query(
+        "SELECT coalesce(sum(size_bytes),0)::bigint AS total FROM file_drafts WHERE tenant_id=$1 AND status='draft' AND storage_ref IS NOT NULL",
+        [tenantId],
+      );
+      return Number(rows[0]?.total ?? 0);
+    });
+  }
 }

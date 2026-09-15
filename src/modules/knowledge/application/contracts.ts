@@ -9,6 +9,14 @@ export interface KnowledgeRepository {
   savePublishedDocument(document: Document, version: DocumentVersion, items: KnowledgeItem[]): Promise<void>;
   searchCandidates(tenantId: string, query: string, allowedDocumentIds: string[], limit: number): Promise<KnowledgeItem[]>;
   listDocumentVersions(tenantId: string, documentId: string): Promise<DocumentVersion[]>;
+  /**
+   * 租户已占用的存储字节数（E-169）：只统计**文件型**版本行的 `size_bytes`。
+   *
+   * 为什么不数 `octet_length(content)`：文本正文与文件字节不是同一种配额对象——内容寻址下
+   * 同一份文件字节可能被多个版本共享，按 `size_bytes` 统计的是"逻辑占用"，与对象存储的实际
+   * 占用量最接近，也最容易向人解释（"你传了多大的文件"）。
+   */
+  sumStorageBytes(tenantId: string): Promise<number>;
 }
 
 /**
@@ -28,6 +36,8 @@ export interface KnowledgeDraftRepository {
   deleteDrafts(tenantId: string, ids: string[], at: Date): Promise<FileDraft[]>;
   /** 过期草稿扫描（含已过期但尚未清理的行）。 */
   listExpiredDrafts(tenantId: string, now: Date, limit: number): Promise<FileDraft[]>;
+  /** 租户草稿区已占用的字节数（E-169）：只数仍是 draft 的行——已入库的字节由正式条目那边统计。 */
+  sumStorageBytes(tenantId: string): Promise<number>;
 }
 
 /** 访问账本里记录的动作：门禁动作，外加"清理"这个不由门禁裁决的系统动作。 */
