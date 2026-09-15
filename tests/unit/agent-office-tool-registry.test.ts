@@ -23,18 +23,20 @@ describe("unified office Agent capability registry", () => {
     const manager = createDevelopmentRequestContext("office-tool-registry-files");
     const ids = getAgentToolRegistry().available(manager).map(({ id }) => id);
     expect(ids).toEqual(expect.arrayContaining([
-      "knowledge.list_library", "knowledge.read_document_text", "knowledge.draft_document",
+      "knowledge.list_library", "knowledge.read_document_text", "knowledge.draft_document", "knowledge.publish_draft",
     ]));
 
-    // 只有读权限的身份拿不到起草工具；完全没有 document 权限的身份三个都拿不到。
+    // 只有读权限的身份拿不到起草与入库工具；完全没有 document 权限的身份四个都拿不到。
     const reader = { ...manager, permissions: ["document:read"] };
     const readerIds = getAgentToolRegistry().available(reader).map(({ id }) => id);
     expect(readerIds).toEqual(expect.arrayContaining(["knowledge.list_library", "knowledge.read_document_text"]));
     expect(readerIds).not.toContain("knowledge.draft_document");
+    expect(readerIds).not.toContain("knowledge.publish_draft");
 
     const nobody = { ...manager, permissions: [] };
     const nobodyIds = getAgentToolRegistry().available(nobody).map(({ id }) => id);
     expect(nobodyIds.filter((id) => id.startsWith("knowledge."))).toEqual([]);
     expect(createDefaultSkillRegistry().forTool("knowledge.draft_document")?.id).toBe("knowledge-collaboration");
+    expect(createDefaultSkillRegistry().forTool("knowledge.publish_draft")?.id).toBe("knowledge-collaboration");
   });
 });

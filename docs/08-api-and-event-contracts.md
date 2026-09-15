@@ -51,6 +51,7 @@ type RequestContext = {
 /meetings /documents /knowledge/search
 /knowledge/documents /knowledge/documents/files /knowledge/documents/:id
 /knowledge/documents/:id/versions /knowledge/documents/:id/versions/:version/content
+/knowledge/drafts /knowledge/drafts/files /knowledge/drafts/:id /knowledge/drafts/:id/content /knowledge/drafts/:id/promote
 /process-definitions /process-instances /approvals
 /agent/runs /agent/proposals /confirmations
 /agent/proposals/:id /agent/proposals/:id/confirm /agent/proposals/:id/amend
@@ -98,6 +99,19 @@ R3 提案（可编辑预览卡）：`GET /agent/proposals/:id` 返回本人可�
 - `GET /api/v1/knowledge/documents/:id/versions/:version/content`：下载字节（`?inline=1` 用于预览）。响应带 `content-type`、`x-content-digest`、`content-disposition`（RFC 5987 支持中文文件名）与 `cache-control: private, no-store`；越权与不存在统一 `404`。文件存储未配置时 `503 FILE_STORAGE_NOT_CONFIGURED`（失败关闭）。
 
 可见性口径：密级 `public`/`internal` 对全员可读；`confidential`/`restricted` 必须命中本人（Owner 或显式用户）、角色、项目、**部门**或**岗位**之一。部门/岗位判据由请求侧按当前主体解析后传入，解析不到即视为不匹配（失败关闭），不会因为"查不到组织信息"而放宽成人人可见。
+
+### 草稿区（E-164）
+
+Agent 或人产出的"还没成为企业依据"的东西。草稿**只有生成者可见**（管理员可读用于排查）、**不进入检索**、默认 7 天后自动清理；不属于你的草稿一律按不存在处理（`404`，不确认"这个 id 存在"）。
+
+- `GET /api/v1/knowledge/drafts?status=draft|promoted|discarded&limit=`：列出**我自己的**草稿。返回元数据与 `contentPreview`（前 200 字）而**不返回整篇正文**（草稿正文可达 20 万字，列表接口不该搬运它们）。
+- `POST /api/v1/knowledge/drafts`：建**文本型**草稿（`{title, content, category?, classification?, summary?, sourceRef?, ttlMs?, 适用范围…}`，`classification` 默认 `internal`）。`ttlMs` 必须在 1 小时～30 天之间，越界 `422 DRAFT_TTL_INVALID`（不允许"永久草稿"）。
+- `POST /api/v1/knowledge/drafts/files`：`multipart/form-data` 建**文件型**草稿（`file` 字段是字节，元数据同上传条目，但没有生效期——生效期属于入库后的正式条目）。
+- `GET /api/v1/knowledge/drafts/:id`：详情（文本型返回 `text`，文件型返回元数据）；`DELETE /api/v1/knowledge/drafts/:id` 丢弃（状态置 `discarded` 并保留痕迹，置为 discarded 后本人也读不到）。
+- `GET /api/v1/knowledge/drafts/:id/content`：文件型草稿的字节（带 `x-content-digest`、`x-draft-id`，读取时校验摘要）。
+- `POST /api/v1/knowledge/drafts/:id/promote`：**入库**，`{confirmed: boolean, confirmationRef?, agentIndexingAllowed?, effectiveAt?, expiresAt?}`。这是"人工确认"那一下：门禁对目标 `library` 域的判定必然是 `ask`，因此 `confirmed !== true` → `409 DRAFT_CONFIRMATION_REQUIRED`，企业库里不会出现任何条目。成功后返回 `{documentId, version, kind}`，草稿状态置 `promoted` 并留下 `promotedDocumentId`；同一条草稿再入库 → `409`。已作废/已过期的草稿 → `404 DRAFT_NOT_AVAILABLE`。
+
+对应的 Agent 工具（`docs/26` §6）：`knowledge.list_library`（只给元数据）、`knowledge.read_document_text`（截断与"文件型给不出正文"都显式告知）、`knowledge.draft_document`（R1 写草稿）、`knowledge.publish_draft`（R2，`confirmationPolicy: always`——未确认时编排器只生成待确认提案，工具根本不会执行）。
 
 会议确认转化的决定保存 `sourceMeetingId`，服务端校验来源会议和决定属于同一租户、同一项目；行动项通过 `decisionId` 关联该决定。知识搜索只返回当前已生效且未过期版本，并在引用中返回原始 `sourceRef`、版本定位、有效时间和不泄露 ACL 明细的 `accessBasis`。
 

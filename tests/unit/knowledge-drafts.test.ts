@@ -51,15 +51,17 @@ describe("E-164 草稿区：写入与可见性", () => {
     expect(await drafts.listDrafts(owner)).toHaveLength(1);
   });
 
-  it("草稿只有生成者本人可读：同事读被门禁拒绝，列表也只列自己的", async () => {
+  it("草稿只有生成者本人可读：同事读当作不存在，列表也只列自己的，且账本留下试探痕迹", async () => {
     const { drafts, log } = fixture();
     const owner = context();
     const draft = await drafts.createTextDraft(owner, { title: "内部备忘", content: "待确认的初稿。" });
 
     const colleague = reader();
-    await expect(drafts.readDraft(colleague, draft.id)).rejects.toThrow("DRAFT_DENIED:FILE_DRAFT_OWNER_ONLY");
+    // **越权与不存在同响应**：草稿是私有草稿纸，连"这个 id 存在"都不告诉别人（与正式条目一致）。
+    await expect(drafts.readDraft(colleague, draft.id)).rejects.toThrow("DRAFT_NOT_FOUND");
+    await expect(drafts.readDraft(colleague, "85000000-0000-4000-8000-0000000000ff")).rejects.toThrow("DRAFT_NOT_FOUND");
     expect(await drafts.listDrafts(colleague)).toEqual([]);
-    // 被拒的尝试同样进账本：安全审计最关心"谁试图读过不属于他的草稿"。
+    // 但账本里照实记了一行：审计要能看到"有人拿别人的草稿 id 来试过"。
     const denied = await log.listFileAccess(DEMO_TENANT_ID, { targetId: draft.id });
     expect(denied.some((entry) => entry.decision === "deny" && entry.reasonCode === "FILE_DRAFT_OWNER_ONLY" && entry.outcome === "failed")).toBe(true);
 
@@ -247,12 +249,19 @@ describe("E-164 草稿区：人工确认后入库", () => {
     expect(files.size).toBe(1);
   });
 
-  it("不能晋升别人的草稿（门禁第 9 条：负责人或管理员）", async () => {
+  it("不能晋升别人的草稿（不属于我的草稿当作不存在，管理员例外）", async () => {
     const { drafts } = fixture();
     const owner = context();
     const draft = await drafts.createTextDraft(owner, { title: "别人的草稿", content: "正文。" });
     const colleague = reader({ permissions: ["document:read", "document:create", "document:update"] });
-    await expect(drafts.promoteDraft(colleague, draft.id, { confirmed: true })).rejects.toThrow("DRAFT_DENIED:FILE_OWNER_REQUIRED");
+    await expect(drafts.promoteDraft(colleague, draft.id, { confirmed: true })).rejects.toThrow("DRAFT_NOT_FOUND");
+
+    // 管理员可以（与 E-161 的"管理员可更新他人条目"同一口径：治理需要能处置离职同事留下的草稿）。
+    const admin = reader({ permissions: ["document:read", "document:create", "document:update", "document:admin"] });
+    const promoted = await drafts.promoteDraft(admin, draft.id, { confirmed: true });
+    expect(promoted.kind).toBe("text");
+    // 归属不因管理员代办而转移：条目仍挂在原生成者名下。
+    expect((await drafts.listDrafts(owner))[0]).toMatchObject({ status: "promoted", ownerId: DEMO_MANAGER_ID });
   });
 
   it("晋升的目标域是企业库：Agent 无论怎么调都拿不到 publish 放行（内核第 10 条）", async () => {

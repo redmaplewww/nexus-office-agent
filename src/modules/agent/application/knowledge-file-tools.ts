@@ -48,6 +48,13 @@ const draftDocumentSchema = z.object({
   sourceRef: z.string().trim().max(500).optional(),
 }).strict();
 
+/** 入库只针对"已经存在的草稿"，因此这里只认 `draftId`（内容以草稿里存的为准，避免"确认的和入库的不是同一份"）。 */
+const publishDraftSchema = z.object({
+  draftId: z.uuid(),
+  effectiveAt: z.iso.datetime({ offset: true }).optional(),
+  expiresAt: z.iso.datetime({ offset: true }).optional(),
+}).strict();
+
 export function registerKnowledgeFileTools(registry: ToolRegistry, dependencies: {
   knowledge: KnowledgeService;
   drafts: KnowledgeDraftService;
@@ -143,6 +150,48 @@ export function registerKnowledgeFileTools(registry: ToolRegistry, dependencies:
         // Agent 起草：记录是哪次运行写的（门禁据此判断密级限制，审计据此回溯到对话）。
         byAgent: true, runId: execution?.agentRunId,
       });
+    },
+  });
+
+  registry.register({
+    id: "knowledge.publish_draft", skillId: "knowledge-collaboration", version: 1,
+    description: "把一份**已存在的草稿**提交入库，成为企业信息库里的正式条目（会带版本、参与权限与检索）。这是高风险动作：必须先让用户确认草稿的标题、分类、密级与适用范围，确认后本工具才会执行。只在用户明确表示“同意/可以入库/发布它/按这个发布”时调用，并传入之前 knowledge.draft_document 返回的 draftId；不要用本工具创建内容，也不要在用户只是让你“看看/再改改”时调用。",
+    requiredPermissions: ["document:create"], riskLevel: 2, confirmationPolicy: "always", sideEffect: "internal_idempotent", timeoutMs: 20_000, maxAttempts: 2,
+    allowedChannels: ["web", "feishu", "dingtalk", "wecom"],
+    inputJsonSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        draftId: { type: "string", format: "uuid", description: "草稿 ID（knowledge.draft_document 的返回值）" },
+        effectiveAt: { type: "string", format: "date-time", description: "可选：生效时间（默认立即生效）" },
+        expiresAt: { type: "string", format: "date-time", description: "可选：失效时间（例如年度标准到期）" },
+      },
+      required: ["draftId"],
+    },
+    inputSchema: publishDraftSchema,
+    preview(input) {
+      const value = publishDraftSchema.parse(input);
+      return `把草稿 ${value.draftId} 入库为企业正式条目（会出现在企业信息库里、按密级与适用范围可见${value.effectiveAt ? `，${value.effectiveAt} 起生效` : ""}）。确认后才会执行。`;
+    },
+    async execute(context, input, execution) {
+      const value = publishDraftSchema.parse(input);
+      try {
+        const result = await dependencies.drafts.promoteDraft(context, value.draftId, {
+          // 工具本身是 `confirmationPolicy: "always"`：能走到 execute 就说明**人已经确认过这次提案**
+          // （未确认时编排器只会生成待确认提案，不会执行工具）。这里的 true 是"确认已发生"的转述，
+          // 不是"Agent 自己给自己放行"——门禁判定的目标域仍是 library，Agent 直接调 publish 依旧被第 10 条拒绝。
+          confirmed: true,
+          confirmationRef: execution?.idempotencyKey ? `proposal:${execution.idempotencyKey}` : undefined,
+          effectiveAt: value.effectiveAt, expiresAt: value.expiresAt,
+        });
+        return { draftId: value.draftId, documentId: result.documentId, version: result.version, kind: result.kind, alreadyPromoted: false };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        if (!message.startsWith("DRAFT_STATUS_NOT_PROMOTABLE:promoted")) throw error;
+        // 幂等重试：上一次执行其实已经把它入库了（执行成功但回执丢失）。这时返回既成事实，
+        // 而不是报一个"失败"让界面以为入库没发生——条目已经在库里了。
+        const { draft } = await dependencies.drafts.readDraft(context, value.draftId);
+        return { draftId: value.draftId, documentId: draft.promotedDocumentId, kind: draft.kind, alreadyPromoted: true };
+      }
     },
   });
 }

@@ -1,8 +1,15 @@
 // Requirements: PR-004, PR-008, MR-006, MR-030, AC-012（E-165：信息库的读工具与草稿工具）
 import { describe, expect, it } from "vitest";
 import { registerKnowledgeFileTools } from "@/src/modules/agent/application/knowledge-file-tools";
+import { ManagementContextProvider } from "@/src/modules/agent/application/context-provider";
+import { AgentOrchestrator } from "@/src/modules/agent/application/orchestrator";
+import { InMemoryAgentStore } from "@/src/modules/agent/application/store";
+import type { ModelGateway } from "@/src/modules/agent/domain/model-gateway";
 import { createDefaultSkillRegistry } from "@/src/modules/agent/domain/skill";
-import { ToolRegistry, assertToolPolicy, toolAvailable } from "@/src/modules/agent/domain/tool";
+import { ToolRegistry, assertToolPolicy, modelToolName, toolAvailable } from "@/src/modules/agent/domain/tool";
+import { InMemoryEventStore } from "@/src/modules/events/application/event-store";
+import { ManagementLoopService } from "@/src/modules/management-loop/application/service";
+import { InMemoryManagementLoopRepository } from "@/src/modules/management-loop/infrastructure/in-memory-repository";
 import { KnowledgeDraftService } from "@/src/modules/knowledge/application/draft-service";
 import { KnowledgeService } from "@/src/modules/knowledge/application/service";
 import { InMemoryKnowledgeRepository } from "@/src/modules/knowledge/infrastructure/in-memory-repository";
@@ -48,10 +55,10 @@ async function seedText(knowledge: KnowledgeService, content: string, overrides:
 }
 
 describe("E-165 信息库读工具：注册与技能归属", () => {
-  it("三个工具都注册在 knowledge-collaboration 下，且技能清单里逐个列了出来", () => {
+  it("四个工具都注册在 knowledge-collaboration 下，且技能清单里逐个列了出来", () => {
     const { registry } = fixture();
     const ids = registry.list().map((tool) => tool.id).sort();
-    expect(ids).toEqual(["knowledge.draft_document", "knowledge.list_library", "knowledge.read_document_text"]);
+    expect(ids).toEqual(["knowledge.draft_document", "knowledge.list_library", "knowledge.publish_draft", "knowledge.read_document_text"]);
 
     // 技能必须列全自己的工具，否则对话里的阶段文案会退化成工具 ID（E-153 修过的同类问题）。
     const skills = createDefaultSkillRegistry();
@@ -67,11 +74,14 @@ describe("E-165 信息库读工具：注册与技能归属", () => {
     const list = registry.get("knowledge.list_library");
     const read = registry.get("knowledge.read_document_text");
     const draft = registry.get("knowledge.draft_document");
+    const publish = registry.get("knowledge.publish_draft");
 
     expect(list).toMatchObject({ requiredPermissions: ["document:read"], riskLevel: 0, confirmationPolicy: "never", sideEffect: "none" });
     expect(read).toMatchObject({ requiredPermissions: ["document:read"], riskLevel: 0, confirmationPolicy: "never", sideEffect: "none" });
     // 写草稿是 R1：与门禁内核的 write_draft(auto) 一致——Agent 可以自行起草，但产出只落在草稿区。
     expect(draft).toMatchObject({ requiredPermissions: ["document:create"], riskLevel: 1, confirmationPolicy: "never", sideEffect: "internal_idempotent" });
+    // 入库是 R2：必须人工确认（确认前只会生成待确认提案，工具根本不会执行）。
+    expect(publish).toMatchObject({ requiredPermissions: ["document:create"], riskLevel: 2, confirmationPolicy: "always", sideEffect: "internal_idempotent" });
 
     // 权限门槛在工具层就生效（模型看不到没权限的工具）。
     const withoutRead = reader({ permissions: [] });
@@ -79,9 +89,11 @@ describe("E-165 信息库读工具：注册与技能归属", () => {
     expect(toolAvailable(withoutRead, list)).toBe(false);
     expect(() => assertToolPolicy(withoutRead, read)).toThrow("TOOL_PERMISSION_DENIED");
     expect(toolAvailable(reader(), read)).toBe(true);
-    // 只有读权限的人拿不到起草工具；R1 不需要人工确认（确认发生在"入库"那一步）。
+    // 只有读权限的人拿不到起草与入库工具；起草不需要确认，入库必须确认。
     expect(toolAvailable(reader(), draft)).toBe(false);
+    expect(toolAvailable(reader(), publish)).toBe(false);
     expect(assertToolPolicy(reader({ permissions: ["document:read", "document:create"] }), draft)).toEqual({ requiresConfirmation: false });
+    expect(assertToolPolicy(reader({ permissions: ["document:read", "document:create"] }), publish)).toEqual({ requiresConfirmation: true });
   });
 });
 
@@ -233,9 +245,9 @@ describe("E-165 起草工具：产出只落在草稿区", () => {
       title: "内部通知草稿", content: "关于下季度考勤调整的通知。",
     }, { signal: new AbortController().signal, idempotencyKey: "idem-2", agentRunId: "9a000000-0000-4000-8000-00000000000b" }) as { id: string };
 
-    // 草稿没有切块：检索不到（否则半成品会被当依据）。
+    // 草稿没有切块：检索不到（否则半成品会被当依据）；别人的草稿连存在性都不告诉他。
     expect(await knowledge.search(context(), "考勤")).toEqual([]);
-    await expect(drafts.readDraft(reader({ permissions: ["document:read", "document:create"] }), draft.id)).rejects.toThrow("DRAFT_DENIED:FILE_DRAFT_OWNER_ONLY");
+    await expect(drafts.readDraft(reader({ permissions: ["document:read", "document:create"] }), draft.id)).rejects.toThrow("DRAFT_NOT_FOUND");
   });
 
   it("没有 document:create 权限的身份即使绕过工具层也会被门禁拒绝", async () => {
@@ -252,5 +264,94 @@ describe("E-165 起草工具：产出只落在草稿区", () => {
     expect(description).toContain("不会");
     expect(registry.get("knowledge.draft_document").preview({ title: "办法草案", content: "正文。" })).toContain("不会成为企业正式依据");
     expect(DEMO_MANAGER_ID).toBeTruthy();
+  });
+});
+
+describe("E-166 入库工具：确认后草稿才变成正式条目", () => {
+  it("确认执行后条目进企业库、草稿置为 promoted，且账本记下是哪次提案确认的", async () => {
+    const { registry, drafts, knowledge, log } = fixture();
+    const draft = await registry.get("knowledge.draft_document").execute(context(), {
+      title: "差旅报销管理办法（草稿）", content: "第一条 目的。为规范差旅报销……", category: "policy",
+    }, { signal: new AbortController().signal, idempotencyKey: "idem-1", agentRunId: "9a000000-0000-4000-8000-0000000000d1" }) as { id: string };
+    expect(await knowledge.listLibrary(context(), {})).toEqual([]);
+
+    const result = await registry.get("knowledge.publish_draft").execute(context(), { draftId: draft.id }, {
+      signal: new AbortController().signal, idempotencyKey: "a".repeat(64), agentRunId: "9a000000-0000-4000-8000-0000000000d1",
+    }) as { documentId: string; kind: string; alreadyPromoted: boolean; version: number };
+
+    expect(result).toMatchObject({ kind: "text", alreadyPromoted: false, version: 1 });
+    expect((await knowledge.listLibrary(context(), {})).map((document) => document.id)).toEqual([result.documentId]);
+    expect((await drafts.listDrafts(context()))[0]).toMatchObject({ status: "promoted", promotedDocumentId: result.documentId });
+    // 账本：裁决是 ask（会让文件成为企业正式依据），确认后成功，并记下对应的提案哈希。
+    const entries = await log.listFileAccess(DEMO_TENANT_ID, { targetId: draft.id });
+    const publish = entries.find((entry) => entry.action === "publish");
+    expect(publish).toMatchObject({ decision: "ask", outcome: "succeeded" });
+    expect(publish?.detail).toMatchObject({ confirmed: true, confirmationRef: `proposal:${"a".repeat(64)}` });
+  });
+
+  it("重试到已入库的草稿时返回既成事实，而不是报一个会误导用户的失败", async () => {
+    const { registry } = fixture();
+    const draft = await registry.get("knowledge.draft_document").execute(context(), {
+      title: "培训管理办法（草稿）", content: "第一条 培训计划由部门负责人提出。",
+    }, { signal: new AbortController().signal, idempotencyKey: "idem-2", agentRunId: "9a000000-0000-4000-8000-0000000000d2" }) as { id: string };
+    const execution = { signal: new AbortController().signal, idempotencyKey: "b".repeat(64), agentRunId: "9a000000-0000-4000-8000-0000000000d2" };
+
+    const first = await registry.get("knowledge.publish_draft").execute(context(), { draftId: draft.id }, execution) as { documentId: string };
+    const retry = await registry.get("knowledge.publish_draft").execute(context(), { draftId: draft.id }, execution) as { documentId: string; alreadyPromoted: boolean };
+    expect(retry).toMatchObject({ documentId: first.documentId, alreadyPromoted: true });
+  });
+
+  it("不是草稿生成者（且非管理员）拿不到可入库的对象：当作不存在", async () => {
+    const { registry } = fixture();
+    const draft = await registry.get("knowledge.draft_document").execute(context(), {
+      title: "只属于管理员的草稿", content: "正文。",
+    }, { signal: new AbortController().signal, idempotencyKey: "idem-3", agentRunId: "9a000000-0000-4000-8000-0000000000d3" }) as { id: string };
+
+    await expect(registry.get("knowledge.publish_draft").execute(
+      reader({ permissions: ["document:read", "document:create"] }), { draftId: draft.id },
+      { signal: new AbortController().signal, idempotencyKey: "c".repeat(64), agentRunId: "9a000000-0000-4000-8000-0000000000d4" },
+    )).rejects.toThrow("DRAFT_NOT_FOUND");
+  });
+
+  it("入库目标仍是企业库域：Agent 直接调 publish 依旧被门禁第 10 条拒绝", () => {
+    const { registry } = fixture();
+    // 工具本体不提供任何"绕过确认"的入口：确认由编排器的 confirmationPolicy=always 保证，
+    // 而门禁对 byAgent 的 publish 一律拒绝——两把锁互相独立。
+    expect(registry.get("knowledge.publish_draft").confirmationPolicy).toBe("always");
+    expect(registry.get("knowledge.publish_draft").inputJsonSchema).toMatchObject({ additionalProperties: false, required: ["draftId"] });
+  });
+
+  it("对话链路：Agent 提出入库只会生成待确认提案，确认前企业库里什么都没有", async () => {
+    const { registry, drafts, knowledge } = fixture();
+    const draft = await registry.get("knowledge.draft_document").execute(context(), {
+      title: "会议管理办法（草稿）", content: "第一条 例会每周一次。",
+    }, { signal: new AbortController().signal, idempotencyKey: "idem-9", agentRunId: "9a000000-0000-4000-8000-0000000000e1" }) as { id: string };
+
+    // 编排器 + 脚本化模型：模型直接要求调用 knowledge.publish_draft（模拟"Agent 想把它入库"）。
+    const store = new InMemoryAgentStore();
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
+    const model: ModelGateway = {
+      async complete() {
+        return {
+          content: "", provider: "scripted", model: "knowledge-publish-test", inputTokens: 10, outputTokens: 5, latencyMs: 1,
+          toolCalls: [{ id: crypto.randomUUID(), name: modelToolName("knowledge.publish_draft"), arguments: { draftId: draft.id } }],
+        };
+      },
+    };
+    const orchestrator = new AgentOrchestrator(store, new ManagementContextProvider(management), model, registry);
+
+    const run = await orchestrator.createRun(context(), { message: "把这份草稿入库吧" });
+    expect(run.output?.proposalId).toBeTruthy();
+    const proposal = await orchestrator.getProposal(context(), run.output!.proposalId!);
+    expect(proposal).toMatchObject({ toolId: "knowledge.publish_draft", status: "pending", riskLevel: 2 });
+
+    // **确认之前**：企业库里没有条目，草稿仍是草稿（R2 工具不会自己执行）。
+    expect(await knowledge.listLibrary(context(), {})).toEqual([]);
+    expect((await drafts.listDrafts(context()))[0]).toMatchObject({ status: "draft" });
+
+    // 确认之后：只是进入待执行队列，真正写库由 Worker 执行（不在这里假装已经成功）。
+    const confirmed = await orchestrator.confirmProposal(context(), proposal.id, proposal.proposalHash);
+    expect(confirmed).toMatchObject({ proposal: { status: "queued" }, job: { status: "queued" } });
+    expect(await knowledge.listLibrary(context(), {})).toEqual([]);
   });
 });

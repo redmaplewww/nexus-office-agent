@@ -67,6 +67,19 @@ const errorRules: ErrorRule[] = [
   { match: codes(["FILE_STORAGE_NOT_CONFIGURED", "FILE_STORAGE_MEMORY_FORBIDDEN_IN_PRODUCTION"]), status: 503, message: "文件存储尚未配置（生产环境必须显式设置存储根目录），系统已安全关闭文件上传与下载。" },
   { match: codes(["FILE_OBJECT_NOT_FOUND", "FILE_OBJECT_CORRUPTED", "FILE_STORAGE_REF_INVALID", "DOCUMENT_FILE_UNAVAILABLE"]), status: 500, message: "文件字节不可用（缺失或摘要不匹配），已拒绝返回内容；请联系管理员核查存储与备份。" },
   { match: codes(["DOCUMENT_KIND_MISMATCH"]), status: 409, message: "文本型知识与文件型条目的版本不能混用：请在该条目对应类型的入口追加版本。" },
+  // 草稿区（E-164）：入库确认、状态转移与草稿专属约束。必须排在通用 `_REQUIRED`/`_CONFLICT` 规则之前。
+  { match: codes(["DRAFT_CONFIRMATION_REQUIRED"]), status: 409, message: "把草稿变成企业正式条目需要你确认：请由本人核对标题、分类、密级与适用范围后重新提交（带确认标志）。" },
+  { match: codes(["DRAFT_DENIED:FILE_OWNER_REQUIRED", "DRAFT_DENIED:POLICY_PERMISSION_MISSING", "DRAFT_DENIED:POLICY_DATA_SCOPE_DENIED"]), status: 403, code: "ACCESS_DENIED", message: "只有该草稿的生成者（或管理员）可以把它入库。" },
+  { match: codes(["DRAFT_DENIED:FILE_SCOPE_NOT_MATCHED", "DRAFT_DENIED:FILE_CLASSIFICATION_RESTRICTED"]), status: 403, code: "ACCESS_DENIED", message: "该草稿的密级与适用范围不允许你入库：机密/受限草稿需要你本人在适用范围内，受限级要走企业受控流程。" },
+  // 已作废/被清理的草稿：对生成者本人来说是"它不在了"，不是"你没权限"——所以是 404 而不是 403。
+  // **必须排在通用 `DRAFT_DENIED:` 规则之前**，否则会被下一条 403 抢走。
+  { match: codes(["DRAFT_DENIED:FILE_NOT_AVAILABLE", "DRAFT_DENIED:FILE_EXPIRED"]), status: 404, code: "DRAFT_NOT_AVAILABLE", message: "这份草稿已作废、已过期或被清理，无法再查看；需要的话请重新起草一份。" },
+  { match: (code) => code.startsWith("DRAFT_DENIED:"), status: 403, code: "ACCESS_DENIED", message: "当前身份无权对该草稿执行此操作。" },
+  { match: (code) => code.startsWith("DRAFT_STATUS_NOT_PROMOTABLE:") || code.startsWith("DRAFT_STATUS_NOT_DISCARDABLE:") || code === "DRAFT_STATUS_CHANGED", status: 409, message: "这份草稿已经入库或已被丢弃，状态不允许再次操作（草稿只能入库一次）。" },
+  { match: codes(["DRAFT_NOT_FOUND"]), status: 404, message: "草稿不存在，或者不属于当前用户（草稿只有生成者可见）。" },
+  { match: codes(["DRAFT_CONTENT_REQUIRED", "DRAFT_TITLE_REQUIRED", "DRAFT_TTL_INVALID", "DRAFT_CATEGORY_INVALID", "DRAFT_EXPIRY_INVALID"]), status: 422, message: "草稿内容不符合约束：请检查标题与正文是否为空、存活期是否在 1 小时到 30 天之间。" },
+  { match: codes(["DRAFT_CONTENT_DIGEST_MISMATCH"]), status: 500, message: "草稿字节与登记摘要不一致，已拒绝返回内容；请联系管理员核查存储。" },
+  { match: codes(["DRAFT_PROMOTION_MARK_FAILED"]), status: 409, message: "条目已入库，但草稿状态没能更新：请刷新后在信息库里核对该条目，不要重复入库。" },
   { match: codes(["CLIENT_DEVICE_REVOKED", "CLIENT_PUSH_DISABLED"]), status: 409, message: "客户端设备已撤销或当前策略不允许该能力。" },
   { match: (code) => code.includes("INVALID_TRANSITION") || code.includes("CANNOT_") || code.includes("_REQUIRED") || code.includes("_PENDING") || code.includes("_LOCKED") || code.includes("_CONFLICT") || code.includes("_CHAIN_CHANGED") || code.includes("_NOT_PENDING") || code.includes("_NOT_ACTIVE") || code.includes("_VERSION_MISSING") || code.includes("MIXED_ARTIFACT_REFERENCES"), status: 409, message: "当前业务状态不允许该操作。" },
 ];

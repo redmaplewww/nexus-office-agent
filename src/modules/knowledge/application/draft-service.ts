@@ -132,9 +132,9 @@ export class KnowledgeDraftService {
     return this.drafts.listDrafts(context.tenantId, { ownerId: context.actorId, status: options.status, limit: options.limit });
   }
 
-  /** 读草稿内容：文本返回正文，文件返回字节（走门禁，非本人拿不到）。 */
+  /** 读草稿内容：文本返回正文，文件返回字节（走门禁；不属于我的草稿当作不存在）。 */
   async readDraft(context: RequestContext, draftId: string, options: { applicability?: ActorApplicability; byAgent?: boolean } = {}): Promise<{ draft: FileDraft; text?: string; bytes?: Uint8Array }> {
-    const draft = await this.requireDraft(context, draftId);
+    const draft = await this.requireOwnDraft(context, draftId, "read_content");
     const settle = await this.openAudit(context, draft, "read_content", options.byAgent, options.applicability);
     if (draft.kind === "text") {
       await settle("succeeded", { sizeBytes: byteLength(draft.content ?? "") });
@@ -174,7 +174,7 @@ export class KnowledgeDraftService {
     effectiveAt?: string;
     expiresAt?: string;
   }): Promise<{ draft: FileDraft; documentId: string; version: number; kind: DocumentKind }> {
-    const draft = await this.requireDraft(context, draftId);
+    const draft = await this.requireOwnDraft(context, draftId, "publish");
     if (draft.status !== "draft") throw new Error(`DRAFT_STATUS_NOT_PROMOTABLE:${draft.status}`);
     const decision = decideFileAccess({
       context, ref: fileRefForPromotion(draft), action: "publish",
@@ -216,7 +216,7 @@ export class KnowledgeDraftService {
 
   /** 丢弃草稿：状态置为 discarded（保留痕迹），字节按引用规则留给运维批次回收。 */
   async discardDraft(context: RequestContext, draftId: string): Promise<FileDraft> {
-    const draft = await this.requireDraft(context, draftId);
+    const draft = await this.requireOwnDraft(context, draftId, "write_draft");
     // 状态检查放在门禁之前：已入库/已丢弃的草稿是"状态不对"而不是"权限不够"，
     // 报错要说清楚是哪一种，否则界面只能显示一句没用的"操作失败"。
     if (draft.status !== "draft") throw new Error(`DRAFT_STATUS_NOT_DISCARDABLE:${draft.status}`);
@@ -269,6 +269,30 @@ export class KnowledgeDraftService {
     const draft = await this.drafts.getDraft(context.tenantId, draftId);
     if (!draft) throw new Error("DRAFT_NOT_FOUND");
     return draft;
+  }
+
+  private isAdmin(context: RequestContext): boolean {
+    return context.permissions.includes("*") || context.permissions.includes("document:admin");
+  }
+
+  /**
+   * 读/改草稿的入口：**不属于我（且我不是管理员）的草稿一律当作不存在**。
+   *
+   * 为什么不能返回"这是别人的草稿"（403）：草稿是私有草稿纸，连"这个 id 存在"本身都是信息。
+   * 正式条目早就这么做（越权与不存在同响应，不泄露存在性），草稿没有理由更宽松。
+   * 代价是**对外的错误无法区分**，所以账本里照实记一行 `deny/FILE_DRAFT_OWNER_ONLY`
+   * （"有人拿别人的草稿 id 来试"这件事，审计要看得见）。
+   */
+  private async requireOwnDraft(context: RequestContext, draftId: string, action: "read_content" | "write_draft" | "publish" = "read_content"): Promise<FileDraft> {
+    const draft = await this.requireDraft(context, draftId);
+    if (draft.ownerId === context.actorId || this.isAdmin(context)) return draft;
+    await this.accessLog?.appendFileAccess({
+      tenantId: context.tenantId, actorType: "user", actorId: context.actorId, traceId: context.traceId,
+      action, domain: "draft", targetId: draft.id, decision: "deny", outcome: "failed",
+      reasonCode: "FILE_DRAFT_OWNER_ONLY", detail: { visibility: "hidden_as_not_found" },
+      occurredAt: this.now().toISOString(),
+    }).catch(() => undefined);
+    throw new Error("DRAFT_NOT_FOUND");
   }
 
   /**

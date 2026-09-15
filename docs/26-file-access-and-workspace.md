@@ -104,15 +104,16 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
 `tests/integration/knowledge-drafts-postgres.test.ts` 的 `SET ROLE` 用例，其中一条断言专门记录
 "超级用户下同样的查询能读到别的租户的行"）。上生产必须给应用配非超级用户、非 `BYPASSRLS` 的连接角色。
 
-## 6. Agent 侧的三个文件工具（E-165）
+## 6. Agent 侧的四个文件工具（E-165/E-166）
 
-工具只有三个，对应三种权限强度，且**没有一个能让 Agent 自己拍板**：
+工具只有四个，对应四种权限强度，且**没有一个能让 Agent 自己拍板**：
 
 | 工具 | 风险/确认 | 做什么 | 不做什么 |
 |---|---|---|---|
 | `knowledge.list_library` | R0 / 不需要确认 | 列**元数据**：标题、分类、密级、摘要、适用岗位、`kind`（text/file） | 不返回正文 |
 | `knowledge.read_document_text` | R0 / 不需要确认 | 读**文本型**条目正文，带截断与降级告知 | 文件型条目不编造内容；不允许进模型的条目直接拒 |
-| `knowledge.draft_document` | R1 / 不需要确认 | 把起草的文本存进**草稿区**（仅生成者可见、不进检索、TTL 7 天） | **不进企业库**；入库要人确认 |
+| `knowledge.draft_document` | R1 / 不需要确认 | 把起草的文本存进**草稿区**（仅生成者可见、不进检索、TTL 7 天） | **不进企业库**；不入检索 |
+| `knowledge.publish_draft` | R2 / **必须人工确认** | 把已有草稿提交入库（复核确认后由 Worker 执行） | 不能创建内容、不能凭空发布、不能绕过确认 |
 
 三条写下来的语义：
 
@@ -124,8 +125,13 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
   因此密级、适用范围、`agentIndexingAllowed`、状态与有效期与人工界面完全一致；
   `restricted` 与 `agentIndexingAllowed=false` 的条目对 Agent **连元数据都不给**
   （"不进模型"就是整条记录都不进，而不是只挡正文）。
-- **起草不是发布**。`draft_document` 的工具描述里写明"草稿区、7 天后清理、不会成为企业正式依据"，
-  并要求模型不得声称已发布或已生效——避免"Agent 写了一份制度"被用户理解成"公司已经发布了制度"。
+- **起草不是发布，确认才是**。`draft_document` 的工具描述里写明"草稿区、7 天后清理、不会成为企业正式依据"，
+  并要求模型不得声称已发布或已生效；`publish_draft` 是 R2 + `confirmationPolicy: always`：
+  **未确认时编排器只生成待确认提案，工具不会执行**（有测试钉住"确认前企业库里什么都没有"）。
+  工具内部传给 `promoteDraft` 的 `confirmed: true` 是"人已经确认过这次提案"的转述，不是 Agent 自己放行自己——
+  门禁判定的目标域仍是 `library`，Agent 直接调 `publish` 依旧被第 10 条拒绝，两把锁互相独立。
+  重试到"其实已经入库了"的草稿时，工具返回既成事实（`alreadyPromoted: true`）而不是报一个
+  会让用户以为没入库的失败。
 
 ## 7. 与既有实现的关系
 
@@ -158,13 +164,12 @@ Pi 侧的路径级约束（相对路径、保护路径、只读挂载）由 Pi �
 
 ## 9. 后续批次
 
-1. 草稿的 HTTP 与界面：`/api/v1/knowledge/drafts` + 信息库页的"待确认草稿"页签 + 浏览器验收
-2. 入库工具：`knowledge.publish_draft`（R2、必须人工确认）走平台既有的 AgentToolJob 确认管线，
-   把"Agent 起草 → 人确认 → 入库"接成对话里的一条链路
-3. 授权凭证：一次性 / 本会话 / 沉淀为规则（对应 Codex 的 `ApprovedForSession` 与 execpolicy 修订）
-4. 对话内 `Attachment{fileRef}` 输入项 + 上传到草稿区
-5. 配额（单文件 25MB / 租户 5GB）与草稿到期提醒并入常驻调度
-6. 对象回收：按摘要统计 `document_versions` 与 `file_drafts` 的引用后再删字节（当前草稿清理只删行）
-7. 账本留存：半年以前的行的清理批次（策略已放行，代码待补）
-8. 文件内容进检索：为 PDF/Word 做文本抽取后写入 `knowledge_items`，让 `read_document_text`
+1. 草稿的界面：信息库页的"待确认草稿"页签（列表/预览/入库确认/丢弃）+ 真实浏览器验收
+2. 授权凭证：一次性 / 本会话 / 沉淀为规则（对应 Codex 的 `ApprovedForSession` 与 execpolicy 修订）
+3. 对话内 `Attachment{fileRef}` 输入项 + 上传到草稿区
+4. 配额（单文件 25MB / 租户 5GB）与草稿到期提醒并入常驻调度
+5. 对象回收：按摘要统计 `document_versions` 与 `file_drafts` 的引用后再删字节（当前草稿清理只删行）
+6. 账本留存：半年以前的行的清理批次（策略已放行，代码待补）
+7. 文件内容进检索：为 PDF/Word 做文本抽取后写入 `knowledge_items`，让 `read_document_text`
    对文件型条目也能给出片段（当前是显式降级）
+8. 归档动作：`archive` 的门禁规则已就位（R2 `ask`），但还没有对外的归档入口与界面
