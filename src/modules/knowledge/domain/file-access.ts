@@ -82,6 +82,16 @@ export type FileRef = {
   scope?: FileScope;
   ownerId?: string;
   status?: "draft" | "published" | "archived" | "active" | "revoked";
+  /**
+   * 目标条目**是否已存在**（E-164）。
+   *
+   * 为什么要显式说出来：`publish` 这个动作既用于"新建条目"也用于"给已有条目追加版本"，
+   * 而两者需要的基础权限不同——新建要 `document:create`，追加版本是 `document:update`
+   * （E-161 交付的"管理员更新条目"就走这条路）。内核不能靠猜（版本号、id 是不是 uuid 都不可靠），
+   * 因此由调用方明确告知；错报只会让判定更严（说 existing 但实际新建 → 要求 update 权限），
+   * 而归属要求（第 9 条）与风险分层（第 11 条）不受影响。
+   */
+  existing?: boolean;
   /** 生效/失效（失效后连读内容都要拒）。 */
   expiresAt?: string;
   /** 保护引用：门禁规则、审计、权限配置等"定义规则的文件"，任何动作一律拒绝。 */
@@ -118,6 +128,13 @@ const REQUIRED_PERMISSION: Record<FileAction, string> = {
   archive: "document:update",
   share: "document:read",
 };
+
+/** 给**已有条目**追加版本时，权限要求降为 `document:update`（新建才是 `document:create`）。 */
+const REQUIRED_PERMISSION_EXISTING: Partial<Record<FileAction, string>> = { publish: "document:update" };
+
+function requiredPermission(action: FileAction, ref: FileRef): string {
+  return (ref.existing ? REQUIRED_PERMISSION_EXISTING[action] : undefined) ?? REQUIRED_PERMISSION[action];
+}
 
 /** 各域允许的动作（域本身也是一道门：不存在的组合直接拒绝）。 */
 const DOMAIN_ACTIONS: Record<FileDomain, FileAction[]> = {
@@ -163,8 +180,8 @@ export function matchesFileScope(context: RequestContext, ref: FileRef, applicab
  * 3. 基础权限（`evaluateAccess`：权限 + 数据范围 + 租户一致） → deny
  * 4. 受限密级 → deny（不进模型、不出租户，连元数据都不给 Agent）
  * 5. 失效/状态不可用 → deny
- * 6. 草稿区越权（非本人） → deny
- * 7. 机密级适用范围未命中 → deny
+ * 6. 草稿区越权（非本人） → deny（管理员例外）
+ * 7. 机密级适用范围未命中 → deny（管理员例外，见规则内注释）
  * 8. 资源约束（类型白名单、单文件大小、配额） → deny
  * 9. 入库/归档需要 Owner 或管理员 → 否则 deny
  * 10. 风险分层：读 → auto；写草稿 → auto；入库/归档 → ask；外发 → ask
@@ -202,15 +219,17 @@ export function decideFileAccess(input: {
     return deny("FILE_TENANT_MISMATCH", "该文件不属于当前租户。");
   }
   const policy = evaluateAccess({
-    context, action: action === "read_meta" || action === "read_content" ? "read" : action === "archive" ? "update" : "create",
+    context,
+    action: action === "read_meta" || action === "read_content" ? "read" : action === "archive" ? "update" : (ref.existing ? "update" : "create"),
     // `projectId` 必须带上：平台的数据范围判定里 `project` 作用域是靠它命中的，
     // 少传会让"按项目授权"的调用人突然读不到文件（E-161 的既有行为）。
     resource: { tenantId: ref.tenantId, type: "document", id: ref.id, ownerId: ref.ownerId, projectId: ref.scope?.projectIds[0] },
   });
   if (!policy.allowed) {
+    const required = requiredPermission(action, ref);
     if (policy.reason === "TENANT_MISMATCH") return deny("FILE_TENANT_MISMATCH", "该文件不属于当前租户。");
-    if (policy.reason === "PERMISSION_MISSING" && !hasPermission(context, REQUIRED_PERMISSION[action])) {
-      return deny("POLICY_PERMISSION_MISSING", `当前身份缺少 ${REQUIRED_PERMISSION[action]} 权限。`);
+    if (policy.reason === "PERMISSION_MISSING" && !hasPermission(context, required)) {
+      return deny("POLICY_PERMISSION_MISSING", `当前身份缺少 ${required} 权限。`);
     }
     return deny("POLICY_DATA_SCOPE_DENIED", "该文件不在你的数据范围内。");
   }
@@ -238,7 +257,15 @@ export function decideFileAccess(input: {
   }
 
   // 7. 机密级与受限级的适用范围判定（公开/内部不需要）。
-  if ((ref.classification === "confidential" || ref.classification === "restricted") && !matchesFileScope(context, ref, input.applicability)) {
+  //
+  //    **管理员例外**（与第 6 条草稿、第 9 条归属保持一致）：`document:admin` 的职责就是治理任何条目
+  //    （员工离职后归档、密级定错后更正），而"适用范围"表达的是"这份制度/协议对谁生效"，
+  //    不是"谁负责维护这份档案"。少了这个例外会出现一种荒唐状态：管理员能按第 9 条入库/归档，
+  //    却因为不在适用范围内连条目都看不到——治理权限等于拿不到。
+  //    代价是明确的：管理员可以读到本租户内任何密级的文件内容。这是有意的（治理需要），
+  //    因此它是 `document:admin` 这个权限本身的分量所在，普通同事不受影响。
+  if ((ref.classification === "confidential" || ref.classification === "restricted")
+    && !isAdmin(context) && !matchesFileScope(context, ref, input.applicability)) {
     return deny("FILE_SCOPE_NOT_MATCHED", `该文件是${ref.classification === "restricted" ? "受限" : "机密"}级，且你的身份（本人/角色/部门/岗位）不在它的适用范围内。`);
   }
 

@@ -135,6 +135,39 @@ describe("E-163 文件门禁：三态与拒绝码", () => {
     expect(decideFileAccess({ context: actor({ actorId: OTHER, permissions: ["document:read", "document:update", "document:admin"] }), ref: ref(), action: "archive", now: NOW })).toMatchObject({ decision: "ask" });
   });
 
+  it("新建要 document:create，给已有条目追加版本只要 document:update（`existing` 显式表达）", () => {
+    const updater = actor({ actorId: OTHER, permissions: ["document:read", "document:update"] });
+    // 只有 document:update 的人：不能新建条目……
+    expect(decideFileAccess({ context: updater, ref: ref({ ownerId: OTHER }), action: "publish", now: NOW }))
+      .toMatchObject({ decision: "deny", reason: "POLICY_PERMISSION_MISSING" });
+    // ……但可以给自己的已有条目追加版本（E-161 交付的"更新条目"路径）。
+    expect(decideFileAccess({ context: updater, ref: ref({ ownerId: OTHER, existing: true }), action: "publish", now: NOW }))
+      .toMatchObject({ decision: "ask" });
+    // 别人的已有条目：权限够了也得过归属这一关。
+    expect(decideFileAccess({ context: updater, ref: ref({ ownerId: OWNER, existing: true }), action: "publish", now: NOW }))
+      .toMatchObject({ decision: "deny", reason: "FILE_OWNER_REQUIRED" });
+
+    const creator = actor({ actorId: OTHER, permissions: ["document:read", "document:create"] });
+    expect(decideFileAccess({ context: creator, ref: ref({ ownerId: OTHER }), action: "publish", now: NOW })).toMatchObject({ decision: "ask" });
+    // `document:create` **不能**用来改已有条目（哪怕是自己建的）：改要 `document:update`。
+    expect(decideFileAccess({ context: creator, ref: ref({ ownerId: OTHER, existing: true }), action: "publish", now: NOW }))
+      .toMatchObject({ decision: "deny", reason: "POLICY_PERMISSION_MISSING" });
+  });
+
+  it("管理员可治理适用范围之外的机密条目（否则第 9 条的'管理员可以入库/归档'拿不到）", () => {
+    const confidential = { classification: "confidential" as const, scope: { ...EMPTY_FILE_SCOPE, allowedPositionNames: ["HRBP"] } };
+    const admin = actor({ actorId: OTHER, permissions: ["document:read", "document:create", "document:update", "document:admin"] });
+
+    // 管理员：读得到（不然在信息库里根本找不到这条），也归档得了。
+    expect(decideFileAccess({ context: admin, ref: ref(confidential), action: "read_content", now: NOW })).toMatchObject({ decision: "auto" });
+    expect(decideFileAccess({ context: admin, ref: ref(confidential), action: "archive", now: NOW })).toMatchObject({ decision: "ask" });
+    // 普通同事完全不受影响：适用范围一条都没命中就是拒绝。
+    expect(decideFileAccess({ context: actor({ actorId: OTHER }), ref: ref(confidential), action: "read_content", now: NOW })).toMatchObject({ decision: "deny", reason: "FILE_SCOPE_NOT_MATCHED" });
+    // 受限级对**管理员**也照样受 byAgent 限制（管理员的身份不改变"不进模型"这条）。
+    expect(decideFileAccess({ context: admin, ref: ref({ classification: "restricted", scope: { ...EMPTY_FILE_SCOPE, allowedPositionNames: ["HRBP"] } }), action: "read_content", byAgent: true, now: NOW }))
+      .toMatchObject({ decision: "deny", reason: "FILE_CLASSIFICATION_RESTRICTED" });
+  });
+
   it("资源约束：类型白名单、单文件上限、租户配额分别拒绝", () => {
     const limits = { maxBytes: 25 * 1024 * 1024, quotaRemainingBytes: 1024, allowedMediaTypes: ["application/pdf"] };
     expect(decideFileAccess({ context: actor(), ref: ref({ mediaType: "application/x-msdownload" }), action: "read_meta", limits, now: NOW })).toMatchObject({ reason: "FILE_MEDIA_TYPE_NOT_ALLOWED" });

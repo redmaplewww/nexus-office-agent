@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { evaluateAccess } from "@/src/modules/authorization/domain/policy";
 import type { RequestContext } from "@/src/platform/context/request-context";
 import type { FileObjectStore } from "@/src/platform/storage/file-store";
-import type { KnowledgeRepository } from "@/src/modules/knowledge/application/contracts";
+import type { FileAccessLogAction, FileAccessLogRepository, KnowledgeRepository } from "@/src/modules/knowledge/application/contracts";
 import { decideFileAccess, fileRefFromDocument } from "@/src/modules/knowledge/domain/file-access";
+import type { FileDecision, FileDenyReason, FileDomain } from "@/src/modules/knowledge/domain/file-access";
 import type { Document, DocumentAccess, DocumentCategory, DocumentKind, DocumentVersion, KnowledgeCitation, KnowledgeItem } from "@/src/modules/knowledge/domain/document";
 
 function digest(value: string) {
@@ -61,16 +61,36 @@ function matchesApplicability(access: DocumentAccess, actor: ActorApplicability 
  * 判定语义（租户、权限、数据范围、密级、适用范围、状态、有效期）全部由 `decideFileAccess` 决定，
  * 这样检索、详情、下载三条路径不会各写一套规则。
  */
-function canRead(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): boolean {
-  if (forAgent && !document.access.agentIndexingAllowed) return false;
+function readDecision(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): FileDecision {
   return decideFileAccess({
     context,
     ref: fileRefFromDocument(document),
     action: forAgent ? "read_content" : "read_meta",
     applicability: actor,
     byAgent: forAgent,
-  }).decision !== "deny";
+  });
 }
+
+function canRead(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): boolean {
+  if (forAgent && !document.access.agentIndexingAllowed) return false;
+  return readDecision(context, document, forAgent, actor).decision !== "deny";
+}
+
+/**
+ * 门禁拒绝码 → 既有 HTTP 错误码的映射（E-164）。
+ *
+ * 为什么要有这张表：门禁内核给出的是**结构化拒绝码**（`FILE_OWNER_REQUIRED` 等），
+ * 而 HTTP 层与既有测试依赖 `POLICY_DENIED:<CODE>` 这个形态。这里只做翻译，不做二次判断——
+ * 权限判定本身**只有内核一处**，否则就会出现"内核说不行、服务层说行"的裂缝。
+ */
+const DENY_ERROR_CODE: Partial<Record<FileDenyReason, string>> = {
+  FILE_OWNER_REQUIRED: "DOCUMENT_OWNER_REQUIRED",
+  POLICY_PERMISSION_MISSING: "PERMISSION_MISSING",
+  POLICY_DATA_SCOPE_DENIED: "DATA_SCOPE_DENIED",
+  FILE_TENANT_MISMATCH: "TENANT_MISMATCH",
+  FILE_CLASSIFICATION_RESTRICTED: "DOCUMENT_CLASSIFICATION_RESTRICTED",
+  FILE_AGENT_LIBRARY_WRITE_FORBIDDEN: "AGENT_LIBRARY_WRITE_FORBIDDEN",
+};
 
 function accessBasis(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): KnowledgeCitation["accessBasis"] | null {
   if (!canRead(context, document, forAgent, actor)) return null;
@@ -97,7 +117,46 @@ export class KnowledgeService {
     private readonly now: () => Date = () => new Date(),
     private readonly files?: FileObjectStore,
     private readonly fileLimits: { maxBytes: number; allowedMediaTypes: readonly string[] } = DEFAULT_FILE_LIMITS,
+    private readonly accessLog?: FileAccessLogRepository,
   ) {}
+
+  /**
+   * 打开一条访问账本记录（E-164）——**先记裁决、后执行动作**。
+   *
+   * 顺序是安全语义，不是实现细节：如果先执行再记账，一旦记账失败就会留下"文件被动过、账本上没有"
+   * 的盲区；反过来（本实现）最坏结果是"账本上有一条 attempted、结果未回填"，
+   * 审计能看到"有人在某时刻试图做过这件事"，而调用方拿到的是失败——宁可拒绝，也不做无声操作。
+   *
+   * 未配置账本时返回空实现（内存仓储的单测/演示场景），行为与之前完全一致。
+   */
+  private async openFileAudit(input: {
+    context: RequestContext;
+    action: FileAccessLogAction;
+    domain: FileDomain;
+    targetId: string;
+    decision: FileDecision["decision"];
+    reasonCode?: string;
+    actorType?: "user" | "agent";
+    runId?: string;
+    detail?: Record<string, unknown>;
+  }): Promise<(outcome: "succeeded" | "failed", detail?: Record<string, unknown>) => Promise<void>> {
+    if (!this.accessLog) return async () => undefined;
+    const entry = await this.accessLog.appendFileAccess({
+      tenantId: input.context.tenantId,
+      actorType: input.actorType ?? "user",
+      actorId: input.context.actorId,
+      runId: input.runId,
+      traceId: input.context.traceId,
+      action: input.action,
+      domain: input.domain,
+      targetId: input.targetId,
+      decision: input.decision,
+      reasonCode: input.reasonCode,
+      detail: input.detail ?? {},
+      occurredAt: this.now().toISOString(),
+    });
+    return async (outcome, detail) => { await this.accessLog!.settleFileAccess(entry.tenantId, entry.id, outcome, detail); };
+  }
 
   async listDocuments(context: RequestContext, forAgent = false) {
     const documents = await this.repository.listPublishedDocuments(context.tenantId);
@@ -147,18 +206,48 @@ export class KnowledgeService {
   }
 
   /**
-   * 文件型条目的下载（E-161）：先过同一套可见性判定，再从对象存储读字节，并**再次校验摘要**。
+   * 文件型条目的下载（E-161/E-164）：先过同一套可见性判定，再从对象存储读字节，并**再次校验摘要**。
    * 越权与不存在都返回 `DOCUMENT_NOT_FOUND`，不泄露"存在但你没权限"。
+   *
+   * E-164 起这是**记进访问账本**的动作之一：读文件内容属于需要留痕的访问，
+   * 元数据列表（`listLibrary`）不记账——那是浏览，不是取用。
    */
-  async downloadFile(context: RequestContext, documentId: string, options: { version?: number; actor?: ActorApplicability } = {}) {
+  async downloadFile(context: RequestContext, documentId: string, options: { version?: number; actor?: ActorApplicability; byAgent?: boolean } = {}) {
     const document = await this.repository.getDocument(context.tenantId, documentId);
-    if (!document || !accessBasis(context, document, false, options.actor)) throw new Error("DOCUMENT_NOT_FOUND");
-    if (!this.files) throw new Error("FILE_STORAGE_NOT_CONFIGURED");
+    const decision = document ? readDecision(context, document, options.byAgent ?? false, options.actor) : null;
+    // Agent 读内容的第二道闸：条目自己声明"不允许进模型"（`agentIndexingAllowed=false`）。
+    const agentDenied = Boolean(options.byAgent && document && !document.access.agentIndexingAllowed);
+    const settle = await this.openFileAudit({
+      context, action: "read_content", domain: "library", targetId: documentId,
+      decision: decision?.decision ?? "deny",
+      // 条目不存在与"存在但你没权限"在**响应**上必须一样（都是 DOCUMENT_NOT_FOUND，不泄露存在性），
+      // 但在**账本**上要分开：排查时要能分辨"有人在扫不存在的 id"和"有人在越权读真实文件"。
+      reasonCode: !document ? "DOCUMENT_NOT_FOUND" : agentDenied ? "AGENT_INDEXING_DISALLOWED" : decision?.decision === "deny" ? decision.reason : undefined,
+      actorType: options.byAgent ? "agent" : "user",
+      detail: { documentVersion: options.version ?? document?.currentVersion },
+    });
+    if (!document || !decision || agentDenied || decision.decision === "deny") {
+      await settle("failed");
+      throw new Error("DOCUMENT_NOT_FOUND");
+    }
+    if (!this.files) { await settle("failed", { error: "FILE_STORAGE_NOT_CONFIGURED" }); throw new Error("FILE_STORAGE_NOT_CONFIGURED"); }
     const versionNumber = options.version ?? document.currentVersion;
     const version = await this.repository.getDocumentVersion(context.tenantId, documentId, versionNumber);
-    if (!version) throw new Error("DOCUMENT_NOT_FOUND");
-    if (!version.storageRef || !version.fileName || !version.mediaType) throw new Error("DOCUMENT_FILE_UNAVAILABLE");
-    const bytes = await this.files.get(version.storageRef);
+    if (!version) { await settle("failed", { error: "DOCUMENT_NOT_FOUND" }); throw new Error("DOCUMENT_NOT_FOUND"); }
+    if (!version.storageRef || !version.fileName || !version.mediaType) {
+      await settle("failed", { error: "DOCUMENT_FILE_UNAVAILABLE" });
+      throw new Error("DOCUMENT_FILE_UNAVAILABLE");
+    }
+    // 取字节这一步也要回填结果：对象缺失/摘要不符正是最需要留痕的失败（`settle` 失败不会掩盖它）。
+    const bytes = await (async () => {
+      try {
+        return await this.files!.get(version.storageRef!);
+      } catch (error) {
+        await settle("failed", { error: error instanceof Error ? error.message : String(error), version: versionNumber });
+        throw error;
+      }
+    })();
+    await settle("succeeded", { version: versionNumber, sizeBytes: bytes.byteLength, contentDigest: version.contentDigest });
     return { document, version, fileName: version.fileName, mediaType: version.mediaType, sizeBytes: bytes.byteLength, bytes, contentDigest: version.contentDigest };
   }
 
@@ -193,7 +282,16 @@ export class KnowledgeService {
     const current = input.documentId ? await this.repository.getDocument(context.tenantId, input.documentId) : null;
     if (input.documentId && !current) throw new Error("DOCUMENT_NOT_FOUND");
     if (current && current.kind !== "file") throw new Error("DOCUMENT_KIND_MISMATCH");
-    this.assertCanWrite(context, current);
+    // 条目 id 在这里就定下来（落库前）：门禁判定与访问账本都要用它，新建条目的账本行才能按 id 查到。
+    const documentId = current?.id ?? randomUUID();
+    const decision = this.authorizeWrite(context, documentId, current, input);
+    const settle = await this.openFileAudit({
+      context, action: "publish", domain: "library", targetId: documentId,
+      decision: decision.decision, reasonCode: decision.decision === "deny" ? decision.reason : undefined,
+      actorType: "user",
+      detail: { kind: "file", fileName: input.fileName, mediaType: input.mediaType, sizeBytes: input.bytes.byteLength, classification: input.classification },
+    });
+    if (decision.decision === "deny") { await settle("failed"); throw KnowledgeService.policyDenied(decision); }
     const { effectiveAt, expiresAt } = this.resolveEffectivity(input);
     const publishedAt = this.now();
     const nextVersion = (current?.currentVersion ?? 0) + 1;
@@ -213,7 +311,7 @@ export class KnowledgeService {
       summary: input.summary?.trim() || current.summary, status: "published",
       currentVersion: nextVersion, access, version: current.version + 1,
     } : {
-      id: randomUUID(), tenantId: context.tenantId, title: input.title, ownerId: context.actorId,
+      id: documentId, tenantId: context.tenantId, title: input.title, ownerId: context.actorId,
       classification: input.classification, status: "published", currentVersion: nextVersion,
       kind: "file", category: input.category, summary: input.summary?.trim() || undefined, access, version: 1,
     };
@@ -227,9 +325,13 @@ export class KnowledgeService {
     try {
       await this.repository.savePublishedDocument(document, version, []);
     } catch (error) {
-      await this.files.delete(stored.storageRef).catch(() => undefined);
+      // 只回收**本次新建**的对象：内容寻址意味着同一份字节可能已被正式条目或别的草稿引用，
+      // 删共享对象会把别人正在用的文件一起删掉（`created` 由对象存储负责判断）。
+      if (stored.created) await this.files.delete(stored.storageRef).catch(() => undefined);
+      await settle("failed", { error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
+    await settle("succeeded", { documentId: document.id, version: nextVersion, contentDigest: stored.contentDigest });
     return { document, version };
   }
 
@@ -241,15 +343,47 @@ export class KnowledgeService {
     if (!this.fileLimits.allowedMediaTypes.includes(mediaType)) throw new Error("DOCUMENT_FILE_TYPE_NOT_ALLOWED");
   }
 
-  private assertCanWrite(context: RequestContext, current: Document | null) {
-    const policy = evaluateAccess({
-      context, action: current ? "update" : "create",
-      resource: { tenantId: context.tenantId, type: "document", id: current?.id ?? "new", ownerId: current?.ownerId ?? context.actorId },
+  /**
+   * 写入授权**也走门禁内核**（E-164）：判定的动作是 `publish`（风险 R2、规则 9 要求负责人或管理员、
+   * 规则 10 拒绝 Agent 直接写档案库）。
+   *
+   * **不在这里抛错**：调用方要先拿到裁决去写访问账本（被拒的尝试同样要留痕），
+   * 再决定抛哪个错误码。判定只有内核一处，翻译错误码的活由 `policyDenied` 干。
+   *
+   * `documentId` 由调用方**先生成**再传进来（而不是事后补）：账本行要按条目 id 可查，
+   * 而新建条目的 id 在落库前就已经确定了——若先记 "new" 再回填，账本上这条创建记录就永远查不到。
+   */
+  private authorizeWrite(context: RequestContext, documentId: string, current: Document | null, input: {
+    classification: Document["classification"];
+    allowedUserIds?: string[];
+    allowedRoleCodes?: string[];
+    projectIds?: string[];
+    allowedOrgUnitIds?: string[];
+    allowedPositionNames?: string[];
+  }, byAgent = false): FileDecision {
+    return decideFileAccess({
+      context, action: "publish", byAgent,
+      ref: {
+        domain: "library", tenantId: context.tenantId, id: documentId, version: (current?.currentVersion ?? 0) + 1,
+        existing: Boolean(current),
+        classification: input.classification,
+        scope: {
+          allowedUserIds: input.allowedUserIds ?? current?.access.allowedUserIds ?? [],
+          allowedRoleCodes: input.allowedRoleCodes ?? current?.access.allowedRoleCodes ?? [],
+          projectIds: input.projectIds ?? current?.access.projectIds ?? [],
+          allowedOrgUnitIds: input.allowedOrgUnitIds ?? current?.access.allowedOrgUnitIds ?? [],
+          allowedPositionNames: input.allowedPositionNames ?? current?.access.allowedPositionNames ?? [],
+        },
+        ownerId: current?.ownerId ?? context.actorId,
+        status: "published",
+      },
     });
-    if (!policy.allowed) throw new Error(`POLICY_DENIED:${policy.reason}`);
-    if (current && current.ownerId !== context.actorId && !context.permissions.includes("document:admin") && !context.permissions.includes("*")) {
-      throw new Error("POLICY_DENIED:DOCUMENT_OWNER_REQUIRED");
-    }
+  }
+
+  /** 门禁拒绝码 → 既有 `POLICY_DENIED:<CODE>` 错误形态（HTTP 层与既有调用方不受影响）。 */
+  private static policyDenied(decision: FileDecision): Error {
+    if (decision.decision !== "deny") throw new Error("POLICY_DENIED_UNEXPECTED_ALLOW");
+    return new Error(`POLICY_DENIED:${DENY_ERROR_CODE[decision.reason] ?? decision.reason}`);
   }
 
   private resolveEffectivity(input: { effectiveAt?: string; expiresAt?: string }) {
@@ -282,7 +416,15 @@ export class KnowledgeService {
     const current = input.documentId ? await this.repository.getDocument(context.tenantId, input.documentId) : null;
     if (input.documentId && !current) throw new Error("DOCUMENT_NOT_FOUND");
     if (current && current.kind !== "text") throw new Error("DOCUMENT_KIND_MISMATCH");
-    this.assertCanWrite(context, current);
+    const documentId = current?.id ?? randomUUID();
+    const decision = this.authorizeWrite(context, documentId, current, input);
+    const settle = await this.openFileAudit({
+      context, action: "publish", domain: "library", targetId: documentId,
+      decision: decision.decision, reasonCode: decision.decision === "deny" ? decision.reason : undefined,
+      actorType: "user",
+      detail: { kind: "text", title: input.title, classification: input.classification, contentDigest: digest(input.content.trim()) },
+    });
+    if (decision.decision === "deny") { await settle("failed"); throw KnowledgeService.policyDenied(decision); }
     const publishedAt = this.now();
     const { effectiveAt, expiresAt } = this.resolveEffectivity(input);
     const nextVersion = (current?.currentVersion ?? 0) + 1;
@@ -301,7 +443,7 @@ export class KnowledgeService {
       category: input.category ?? current.category, summary: input.summary?.trim() || current.summary, status: "published",
       currentVersion: nextVersion, access, version: current.version + 1,
     } : {
-      id: randomUUID(), tenantId: context.tenantId, title: input.title, ownerId: context.actorId,
+      id: documentId, tenantId: context.tenantId, title: input.title, ownerId: context.actorId,
       classification: input.classification, status: "published", currentVersion: nextVersion,
       kind: "text", category: input.category ?? "policy", summary: input.summary?.trim() || undefined, access, version: 1,
     };
@@ -317,7 +459,13 @@ export class KnowledgeService {
       chunkIndex: index, content: chunk, locator: `paragraph:${index + 1}`, permissionSnapshot: structuredClone(access),
       status: "active", contentDigest: digest(chunk),
     }));
-    await this.repository.savePublishedDocument(document, version, items);
+    try {
+      await this.repository.savePublishedDocument(document, version, items);
+    } catch (error) {
+      await settle("failed", { error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+    await settle("succeeded", { documentId: document.id, version: nextVersion, itemCount: items.length, contentDigest: version.contentDigest });
     return { document, version, itemCount: items.length };
   }
 

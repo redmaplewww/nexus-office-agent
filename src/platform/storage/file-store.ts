@@ -12,10 +12,12 @@ import path from "node:path";
  * - `storageRef` 形如 `local://<tenantId>/<sha256 前2位>/<sha256 第3-4位>/<sha256>`：
  *   内容寻址（同一份字节只存一份）、按租户隔离目录、天然可做完整性校验。
  * - 读取时**必须**校验引用形状与最终路径仍落在根目录内（防目录穿越），并校验字节摘要与引用一致。
+ * - `put` 返回 `created`：内容寻址意味着**一份字节可能被多条记录共享**（正式条目与草稿引用同一个摘要）。
+ *   因此"写库失败要回滚对象"只能删**本次新建**的对象，删共享对象会把别人正在用的文件一起删掉。
  * - 生产环境没有显式配置根目录时**失败关闭**（`FILE_STORAGE_NOT_CONFIGURED`）：不允许悄悄写到容器临时目录，
  *   否则"上传成功、重启即丢"。开发环境默认写到仓库下的 `.nexus-files/`。
  */
-export type StoredFileObject = { storageRef: string; sizeBytes: number; contentDigest: string };
+export type StoredFileObject = { storageRef: string; sizeBytes: number; contentDigest: string; created: boolean };
 
 export interface FileObjectStore {
   put(input: { tenantId: string; bytes: Uint8Array }): Promise<StoredFileObject>;
@@ -52,12 +54,14 @@ export class LocalDiskFileStore implements FileObjectStore {
     // 内容寻址：已经存在同样摘要的对象就不再写第二遍（并发写下同一份内容也安全）。
     try {
       const existing = await stat(target);
-      if (existing.isFile() && existing.size === input.bytes.byteLength) return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest };
+      if (existing.isFile() && existing.size === input.bytes.byteLength) return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest, created: false };
     } catch { /* 不存在，继续写 */ }
+    let created = true;
     await writeFile(target, input.bytes, { flag: "wx" }).catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
+      created = false;
     });
-    return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest };
+    return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest, created };
   }
 
   async get(storageRef: string): Promise<Uint8Array> {
@@ -85,12 +89,16 @@ export class LocalDiskFileStore implements FileObjectStore {
 export class InMemoryFileStore implements FileObjectStore {
   private readonly objects = new Map<string, Uint8Array>();
 
+  /** 仅供测试观察：当前存了多少个**对象**（内容寻址，同一份字节只算一个）。 */
+  get size(): number { return this.objects.size; }
+
   async put(input: { tenantId: string; bytes: Uint8Array }): Promise<StoredFileObject> {
     if (!input.bytes.byteLength) throw new Error("FILE_EMPTY");
     const contentDigest = digestBytes(input.bytes);
     const storageRef = buildStorageRef(input.tenantId, contentDigest);
-    if (!this.objects.has(storageRef)) this.objects.set(storageRef, new Uint8Array(input.bytes));
-    return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest };
+    const created = !this.objects.has(storageRef);
+    if (created) this.objects.set(storageRef, new Uint8Array(input.bytes));
+    return { storageRef, sizeBytes: input.bytes.byteLength, contentDigest, created };
   }
 
   async get(storageRef: string): Promise<Uint8Array> {

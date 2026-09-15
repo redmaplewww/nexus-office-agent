@@ -108,6 +108,17 @@ describe("E-161 企业信息库：文件条目", () => {
 });
 
 describe("E-161 企业信息库：适用范围与可见性", () => {
+  /**
+   * 普通同事身份：只有 `document:read`，**没有** `document:admin`/`*`。
+   *
+   * 这个 helper 是必要的：默认的开发身份是管理员（权限里有 `*`），而 E-164 起门禁内核
+   * 对管理员放行适用范围（规则 7 的管理员例外，与草稿、归属两条规则一致）——
+   * 用管理员去测"无关同事看不到"会测出"管理员看得到"，断言就失去意义。
+   */
+  function colleague(overrides: Partial<RequestContext> = {}): RequestContext {
+    return context({ actorId: DELIVERY_ID, roles: ["project_manager"], permissions: ["document:read"], ...overrides });
+  }
+
   async function seedAgreement(service: KnowledgeService) {
     return service.publishFile(context(), {
       title: "实习生协议", category: "agreement", classification: "confidential",
@@ -126,20 +137,23 @@ describe("E-161 企业信息库：适用范围与可见性", () => {
     expect((await service.listLibrary(intern)).map((item) => item.id)).toContain(document.document.id);
     expect((await service.downloadFile(intern, document.document.id, {})).fileName).toBe("intern.pdf");
 
-    const outsider = context({ actorId: DELIVERY_ID });
+    const outsider = colleague();
     expect((await service.listLibrary(outsider)).map((item) => item.id)).not.toContain(document.document.id);
     await expect(service.downloadFile(outsider, document.document.id, {})).rejects.toThrow("DOCUMENT_NOT_FOUND");
+
+    // 管理员是例外：治理需要能定位到条目（这就是 `document:admin` 的分量所在）。
+    expect((await service.listLibrary(context({ actorId: DELIVERY_ID }))).map((item) => item.id)).toContain(document.document.id);
   });
 
   it("按部门/岗位适用：解析到部门或岗位的人可见，accessBasis 说明依据", async () => {
     const { service } = fixture();
     const document = await seedAgreement(service);
 
-    const byOrgUnit = context({ actorId: DELIVERY_ID });
+    const byOrgUnit = colleague();
     const orgResult = await service.describeDocument(byOrgUnit, document.document.id, { orgUnitIds: [DELIVERY_ORG_ID], positionNames: [] });
     expect(orgResult.accessBasis).toBe("org_unit");
 
-    const byPosition = context({ actorId: DELIVERY_ID });
+    const byPosition = colleague();
     const positionResult = await service.describeDocument(byPosition, document.document.id, { orgUnitIds: [], positionNames: ["HRBP"] });
     expect(positionResult.accessBasis).toBe("position");
 
@@ -177,11 +191,23 @@ describe("E-161 企业信息库：适用范围与可见性", () => {
   it("只有 Owner 或 document:admin 能追加版本", async () => {
     const { service } = fixture();
     const document = await seedAgreement(service);
-    // 普通同事即使有 document:update 权限，也不能改别人的条目（所有权检查在权限之上）。
+    // 普通同事即使有 document:update 权限也改不了别人的条目。E-164 起写入判定统一走门禁内核，
+    // 因此拒绝码来自内核的规则顺序：这份条目是**机密**级，陌生人先在"适用范围"这条就被拦下
+    // （比"你不是负责人"更早命中），降级为 `FILE_SCOPE_NOT_MATCHED`。
     const outsider = context({ actorId: DELIVERY_ID, permissions: ["document:read", "document:create", "document:update"] });
     await expect(service.publishFile(outsider, {
       documentId: document.document.id, title: "实习生协议", category: "agreement", classification: "confidential",
       fileName: "v2.pdf", mediaType: "application/pdf", bytes: pdf(),
+    })).rejects.toThrow("POLICY_DENIED:FILE_SCOPE_NOT_MATCHED");
+
+    // 内部级条目上，"不是负责人"这条规则自己说话（适用范围只对机密/受限起决定作用）。
+    const internal = await service.publishFile(context(), {
+      title: "内部标准文件", category: "standard", classification: "internal",
+      fileName: "s.pdf", mediaType: "application/pdf", bytes: pdf(),
+    });
+    await expect(service.publishFile(outsider, {
+      documentId: internal.document.id, title: "内部标准文件（改）", category: "standard", classification: "internal",
+      fileName: "s2.pdf", mediaType: "application/pdf", bytes: pdf(),
     })).rejects.toThrow("POLICY_DENIED:DOCUMENT_OWNER_REQUIRED");
 
     // 没有任何 document 写权限的身份更早就被拒（权限判定在前）。

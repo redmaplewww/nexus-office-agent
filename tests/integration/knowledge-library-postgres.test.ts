@@ -4,6 +4,7 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KnowledgeService } from "@/src/modules/knowledge/application/service";
+import { PostgresFileAccessLogRepository } from "@/src/modules/knowledge/infrastructure/postgres-access-log-repository";
 import { PostgresKnowledgeRepository } from "@/src/modules/knowledge/infrastructure/postgres-repository";
 import { InMemoryFileStore } from "@/src/platform/storage/file-store";
 import type { DatabaseExecutor, SqlPrimitive, TransactionalDatabase } from "@/src/platform/database/executor";
@@ -20,7 +21,7 @@ const MIGRATIONS = [
   "0043_work_task_templates.sql", "0045_work_task_progress_tracking.sql", "0046_work_task_handoff_card.sql",
   "0047_announcement_center.sql", "0048_work_package_subtasks.sql", "0049_work_task_notifications.sql",
   "0050_task_reminder_scheduler.sql", "0051_task_notification_retention.sql", "0052_task_notification_channel_worker.sql",
-  "0053_enterprise_file_library.sql",
+  "0053_enterprise_file_library.sql", "0054_file_drafts_and_access_log.sql",
 ];
 
 const pdf = () => new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x42]);
@@ -29,6 +30,7 @@ describe("Postgres 企业信息库（E-161）", () => {
   let database: PGlite;
   let service: KnowledgeService;
   let files: InMemoryFileStore;
+  let accessLog: PostgresFileAccessLogRepository;
 
   beforeEach(async () => {
     database = new PGlite();
@@ -43,7 +45,8 @@ describe("Postgres 企业信息库（E-161）", () => {
       async close() { await database.close(); },
     };
     files = new InMemoryFileStore();
-    service = new KnowledgeService(new PostgresKnowledgeRepository(adapter), () => new Date("2026-09-10T09:00:00.000Z"), files);
+    accessLog = new PostgresFileAccessLogRepository(adapter);
+    service = new KnowledgeService(new PostgresKnowledgeRepository(adapter), () => new Date("2026-09-10T09:00:00.000Z"), files, undefined, accessLog);
     await database.query("INSERT INTO tenants(id,slug,name,status) VALUES($1,'demo','Demo','active')", [DEMO_TENANT_ID]);
     await database.query("SELECT set_config('app.tenant_id',$1,false)", [DEMO_TENANT_ID]);
     await database.query("INSERT INTO users(id,tenant_id,display_name,email,status) VALUES($1,$2,'Manager','manager@example.test','active')", [DEMO_MANAGER_ID, DEMO_TENANT_ID]);
@@ -125,5 +128,29 @@ describe("Postgres 企业信息库（E-161）", () => {
     );
     const rows = (await database.query<{ count: number }>("SELECT count(*)::int AS count FROM document_versions WHERE document_id=$1", [published.document.id])).rows[0];
     expect(Number(rows.count)).toBe(2);
+  });
+
+  it("企业库的写入与下载都落进访问账本（E-164）：publish 是 ask，read_content 记下具体版本", async () => {
+    const owner = createDevelopmentRequestContext("library-postgres-audit");
+    const published = await service.publishFile(owner, {
+      title: "审计用标准", category: "standard", classification: "internal",
+      fileName: "audit.pdf", mediaType: "application/pdf", bytes: pdf(),
+    });
+    await service.downloadFile(owner, published.document.id, {});
+
+    const entries = await accessLog.listFileAccess(DEMO_TENANT_ID, { targetId: published.document.id });
+    const publish = entries.find((entry) => entry.action === "publish");
+    // 入库是 R2：门禁裁决必然是 ask（人点了发布即视为确认），执行成功后回填结果。
+    expect(publish).toMatchObject({ decision: "ask", outcome: "succeeded", actorId: DEMO_MANAGER_ID });
+    expect(publish?.detail).toMatchObject({ kind: "file", fileName: "audit.pdf" });
+
+    const read = entries.find((entry) => entry.action === "read_content");
+    expect(read).toMatchObject({ decision: "auto", outcome: "succeeded" });
+    expect(read?.detail).toMatchObject({ version: 1, sizeBytes: pdf().byteLength, contentDigest: published.version.contentDigest });
+
+    // 只浏览列表不记账（浏览不是取用），但下载一次就有一行——两者必须能区分开。
+    await service.listLibrary(owner);
+    const afterBrowse = await accessLog.listFileAccess(DEMO_TENANT_ID, { targetId: published.document.id });
+    expect(afterBrowse.filter((entry) => entry.action === "read_content")).toHaveLength(1);
   });
 });
