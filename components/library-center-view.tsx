@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { ArrowRight, BookOpenText, Download, FilePlus2, FileText, LockKeyhole, Search, ShieldCheck, Upload } from "lucide-react";
+import { ArrowRight, BookOpenText, Download, FilePlus2, FileText, Inbox, LockKeyhole, Search, ShieldCheck, Trash2, Upload } from "lucide-react";
 
 type LibraryDocument = {
   id: string; title: string; kind: "text" | "file"; category: DocumentCategory; summary?: string;
@@ -15,6 +15,20 @@ type DocumentDetail = { document: LibraryDocument & { access: { allowedUserIds: 
 type Citation = { id: string; title: string; excerpt: string; locator: string; documentVersion: number; classification: string; untrustedContent: true };
 type DirectoryMember = { id: string; displayName: string; orgUnitId?: string; orgUnitName?: string; positionName?: string };
 type Directory = { members: DirectoryMember[]; orgUnits: Array<{ id: string; name: string }>; positions: Array<{ id: string; name: string; orgUnitId: string }> };
+
+/**
+ * 草稿区（E-167）：Agent 或人产出、**还没成为企业依据**的东西。
+ *
+ * 只有一个动作需要人来做决定：「入库」。点它的那一下就是人工确认（服务端要求 `confirmed: true`），
+ * 所以确认面板必须把"将要成为正式依据"的关键事实摊开：标题、分类、密级、适用范围、生效期。
+ * `expiresAt` 用真实的到期时间提醒"不处理就会被清理"——草稿的默认存活期是 7 天。
+ */
+type LibraryDraft = {
+  id: string; title: string; kind: "text" | "file"; category: DocumentCategory; classification: string;
+  status: "draft" | "promoted" | "discarded"; summary?: string; fileName?: string; mediaType?: string;
+  sizeBytes?: number; contentLength: number; contentPreview?: string; expiresAt: string; createdAt: string;
+  promotedDocumentId?: string; runId?: string;
+};
 
 const CATEGORY_LABELS: Record<DocumentCategory, string> = {
   policy: "制度办法", standard: "标准规范", agreement: "协议", contract: "合同", template: "模板",
@@ -50,6 +64,87 @@ export function LibraryCenterView({ onNotice }: { onNotice: (message: string) =>
   const [citations, setCitations] = useState<Citation[]>([]);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [textOpen, setTextOpen] = useState(false);
+  const [tab, setTab] = useState<"library" | "drafts">("library");
+  const [drafts, setDrafts] = useState<LibraryDraft[]>([]);
+  const [draftText, setDraftText] = useState<{ id: string; text: string } | null>(null);
+  const [promoteTarget, setPromoteTarget] = useState<LibraryDraft | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<LibraryDraft | null>(null);
+
+  /**
+   * 我的**待确认**草稿：必须显式带 `status=draft`。
+   *
+   * 服务端默认返回全部状态（草稿/已入库/已丢弃），而这个页签的语义是"还没成为企业依据"——
+   * 少带这个参数会让已入库的草稿继续显示成待确认，角标数字也就成了"我一共有过几份草稿"，
+   * 正是这个功能里最容易误导人的状态错位（E-167 的浏览器验收抓到的就是这个）。
+   */
+  async function loadDrafts() {
+    try {
+      const response = await fetch("/api/v1/knowledge/drafts?status=draft", { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error?.message || "草稿加载失败");
+      setDrafts(payload.data.drafts as LibraryDraft[]);
+    } catch (error) { onNotice(error instanceof Error ? error.message : "草稿加载失败"); }
+  }
+
+  async function readDraft(draft: LibraryDraft) {
+    if (draft.kind === "file") {
+      window.open(`/api/v1/knowledge/drafts/${draft.id}/content`, "_blank", "noopener");
+      return;
+    }
+    setWorking(`draft-${draft.id}`);
+    try {
+      const response = await fetch(`/api/v1/knowledge/drafts/${draft.id}`, { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error?.message || "草稿加载失败");
+      setDraftText({ id: draft.id, text: String(payload.data.text ?? "") });
+    } catch (error) { onNotice(error instanceof Error ? error.message : "草稿加载失败"); }
+    finally { setWorking(""); }
+  }
+
+  /**
+   * 入库 = 人工确认那一下：服务端要求 `confirmed: true`，没有它一律 `DRAFT_CONFIRMATION_REQUIRED`。
+   * 成功后草稿离开待确认列表、条目出现在信息库里，两处一起刷新。
+   */
+  async function promoteDraft(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!promoteTarget) return;
+    const form = new FormData(event.currentTarget);
+    const effectiveAt = String(form.get("effectiveAt") ?? "");
+    const expiresAt = String(form.get("expiresAt") ?? "");
+    setWorking("promote");
+    try {
+      const response = await fetch(`/api/v1/knowledge/drafts/${promoteTarget.id}/promote`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          confirmed: true, confirmationRef: "web:library-drafts",
+          effectiveAt: effectiveAt ? new Date(effectiveAt).toISOString() : undefined,
+          expiresAt: expiresAt ? new Date(expiresAt).toISOString() : undefined,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error?.message || "入库失败");
+      onNotice(`已入库「${promoteTarget.title}」，成为企业正式条目 v${payload.data.version}`);
+      setPromoteTarget(null);
+      setDraftText(null);
+      await Promise.all([loadDrafts(), load()]);
+    } catch (error) { onNotice(error instanceof Error ? error.message : "入库失败"); }
+    finally { setWorking(""); }
+  }
+
+  async function discardDraft() {
+    if (!discardTarget) return;
+    setWorking("discard");
+    try {
+      const response = await fetch(`/api/v1/knowledge/drafts/${discardTarget.id}`, { method: "DELETE" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error?.message || "丢弃失败");
+      onNotice(`已丢弃草稿「${discardTarget.title}」`);
+      setDiscardTarget(null);
+      setDraftText(null);
+      await loadDrafts();
+    } catch (error) { onNotice(error instanceof Error ? error.message : "丢弃失败"); }
+    finally { setWorking(""); }
+  }
 
   async function load(filters: { category?: string; keyword?: string; applicableOnly?: boolean } = {}) {
     setLoading(true);
@@ -81,6 +176,12 @@ export function LibraryCenterView({ onNotice }: { onNotice: (message: string) =>
       .then(async (response) => response.ok ? (await response.json()).data : null)
       .then((data) => { if (active && data) setDirectory({ members: data.members ?? [], orgUnits: data.orgUnits ?? [], positions: data.positions ?? [] }); })
       .catch(() => undefined);
+    // 待确认草稿：Agent 起草完成后人回到这一页做决定，因此进页面就拉一次。
+    // 与上面的条目加载同一写法（setState 发生在 await 之后，不在 effect 体内同步触发）。
+    void fetch("/api/v1/knowledge/drafts?status=draft", { cache: "no-store" })
+      .then(async (response) => ({ response, payload: await response.json() }))
+      .then(({ response, payload }) => { if (!response.ok) throw new Error(payload.error?.message || "草稿加载失败"); if (active) setDrafts(payload.data.drafts as LibraryDraft[]); })
+      .catch((error) => { if (active) onNotice(error instanceof Error ? error.message : "草稿加载失败"); });
     return () => { active = false; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -177,6 +278,16 @@ export function LibraryCenterView({ onNotice }: { onNotice: (message: string) =>
               </div>
             </div>
 
+            <div className="library-tabs" role="tablist" aria-label="企业信息库视图">
+              <button type="button" role="tab" id="library-tab-browse" aria-selected={tab === "library"} className={tab === "library" ? "is-active" : ""} onClick={() => setTab("library")}>
+                <BookOpenText size={13} />信息库<b>{documents.length}</b>
+              </button>
+              <button type="button" role="tab" id="library-tab-drafts" aria-selected={tab === "drafts"} className={tab === "drafts" ? "is-active" : ""} onClick={() => { setTab("drafts"); void loadDrafts(); }}>
+                <Inbox size={13} />待确认草稿<b id="library-draft-count">{drafts.length}</b>
+              </button>
+            </div>
+
+            {tab === "library" ? <>
             <div className="library-filters">
               <label><span>分类</span><select value={category} onChange={(event) => { const next = event.target.value as "" | DocumentCategory; setCategory(next); void load({ category: next }); }}><option value="">全部</option>{CATEGORY_ORDER.map((item) => <option key={item} value={item}>{CATEGORY_LABELS[item]}</option>)}</select></label>
               <label className="library-check"><input type="checkbox" checked={applicableOnly} onChange={(event) => { setApplicableOnly(event.target.checked); void load({ applicableOnly: event.target.checked }); }} /><span>只看对我适用的</span></label>
@@ -250,6 +361,65 @@ export function LibraryCenterView({ onNotice }: { onNotice: (message: string) =>
                 </div>
               </article>)}
             </section>)}
+            </> : null}
+
+            {tab === "drafts" ? <>
+              <p className="library-hint library-drafts-intro">这里是还没成为企业依据的草稿：Agent 在对话里起草的东西会落在这里，只有你能看到、不参与检索，默认 7 天后自动清理。确认无误后点「入库」——那一下就是人工确认，条目会按下面的分类、密级与适用范围进入信息库。</p>
+
+              {promoteTarget ? <form className="library-upload library-draft-confirm" onSubmit={promoteDraft} id="library-draft-promote-form">
+                <header><ShieldCheck size={15} /><div><strong id="library-promote-title">确认入库：{promoteTarget.title}</strong><small>确认后它将成为企业正式条目：出现在信息库里、按密级与适用范围对企业内可见、文本型内容可被 Agent 检索。</small></div></header>
+                <div className="library-draft-facts">
+                  <div><span>分类</span><strong>{CATEGORY_LABELS[promoteTarget.category]}</strong></div>
+                  <div><span>密级</span><strong>{CLASSIFICATION_LABELS[promoteTarget.classification] ?? promoteTarget.classification}</strong></div>
+                  <div><span>形态</span><strong>{promoteTarget.kind === "file" ? promoteTarget.fileName ?? "文件" : `${promoteTarget.contentLength} 字文本`}</strong></div>
+                  <div><span>来源</span><strong>{promoteTarget.runId ? "Agent 起草" : "人工创建"}</strong></div>
+                </div>
+                <div className="library-form-pair">
+                  <label><span>生效时间（可留空＝立即生效）</span><input type="datetime-local" name="effectiveAt" /></label>
+                  <label><span>失效时间（可留空）</span><input type="datetime-local" name="expiresAt" /></label>
+                </div>
+                <p className="library-hint">入库只做这一件事：把这份草稿变成正式条目。它不会自动通知别人，也不会改任何权限设置。</p>
+                <footer>
+                  <button type="button" onClick={() => setPromoteTarget(null)}>再想想</button>
+                  <button type="submit" className="library-primary" id="library-draft-promote-submit" disabled={working === "promote"}>{working === "promote" ? "入库中…" : "确认入库"}</button>
+                </footer>
+              </form> : null}
+
+              {discardTarget ? <div className="library-upload library-draft-confirm">
+                <header><Trash2 size={15} /><div><strong id="library-discard-title">丢弃草稿：{discardTarget.title}</strong><small>丢弃后这份草稿不再可用（会留下「已丢弃」的痕迹，便于解释它去哪了）。正式条目不受影响。</small></div></header>
+                <footer>
+                  <button type="button" onClick={() => setDiscardTarget(null)}>取消</button>
+                  <button type="button" id="library-draft-discard-submit" disabled={working === "discard"} onClick={() => void discardDraft()}>{working === "discard" ? "丢弃中…" : "确认丢弃"}</button>
+                </footer>
+              </div> : null}
+
+              {!drafts.length ? <div className="governance-empty" id="library-drafts-empty">还没有待确认的草稿。在对话里让 Agent「起草一份…」，或在信息库里发布文本/上传文件直接成为正式条目。</div> : null}
+
+              {drafts.map((draft) => <article className="library-item library-draft" key={draft.id} data-draft-id={draft.id} data-draft-status={draft.status}>
+                <div className="library-item-main">
+                  <div className="library-item-title">
+                    <span className={`classification class-${draft.classification}`}>{CLASSIFICATION_LABELS[draft.classification] ?? draft.classification}</span>
+                    {draft.kind === "file" ? <FileText size={13} /> : <BookOpenText size={13} />}
+                    <strong>{draft.title}</strong>
+                    <small>草稿</small>
+                  </div>
+                  {draft.summary ? <p>{draft.summary}</p> : null}
+                  <p className="library-draft-preview">{draft.kind === "file" ? `${draft.fileName ?? "文件"} · ${formatSize(draft.sizeBytes)}` : (draft.contentPreview ?? "").slice(0, 160)}{draft.kind === "text" && draft.contentLength > 160 ? "…" : ""}</p>
+                  <div className="library-item-scope">
+                    <em>{CATEGORY_LABELS[draft.category]}</em>
+                    <em>{draft.kind === "file" ? "文件" : "文本"}</em>
+                    <em className="library-draft-expiry">{draftExpiryLabel(draft.expiresAt)}</em>
+                    {draft.runId ? <em>Agent 起草</em> : null}
+                  </div>
+                  {draftText?.id === draft.id ? <pre className="library-draft-text" id="library-draft-text">{draftText.text}</pre> : null}
+                </div>
+                <div className="library-item-actions">
+                  <button type="button" onClick={() => void readDraft(draft)} disabled={working === `draft-${draft.id}`}>{working === `draft-${draft.id}` ? "加载中…" : draft.kind === "file" ? "打开原件" : "看全文"}</button>
+                  <button type="button" id={`library-draft-promote-${draft.id}`} className="library-primary" onClick={() => { setPromoteTarget(draft); setDiscardTarget(null); }}>入库<ArrowRight size={13} /></button>
+                  <button type="button" id={`library-draft-discard-${draft.id}`} onClick={() => { setDiscardTarget(draft); setPromoteTarget(null); }}><Trash2 size={13} />丢弃</button>
+                </div>
+              </article>)}
+            </> : null}
           </section>
 
           {detail ? <section className="governance-card library-detail">
@@ -291,6 +461,19 @@ export function LibraryCenterView({ onNotice }: { onNotice: (message: string) =>
 
 function accessBasisLabel(basis: string): string {
   return ({ owner: "本人负责", explicit_user: "指定成员", role: "角色", project: "项目", org_unit: "部门", position: "岗位", classification: "密级" } as Record<string, string>)[basis] ?? basis;
+}
+
+/**
+ * 草稿剩余存活期：草稿默认 7 天后自动清理，界面必须让人看见"再不处理就没了"，
+ * 而不是等它消失后才发现。不足 24 小时用小时显示（更紧迫），已过期如实说明。
+ */
+function draftExpiryLabel(expiresAt: string): string {
+  const remaining = Date.parse(expiresAt) - Date.now();
+  if (!Number.isFinite(remaining)) return "到期时间未知";
+  if (remaining <= 0) return "已过期（等待清理）";
+  const hours = Math.floor(remaining / 3_600_000);
+  if (hours < 24) return `${Math.max(hours, 1)} 小时后自动清理`;
+  return `${Math.floor(hours / 24)} 天后自动清理`;
 }
 
 function splitList(value: string): string[] {

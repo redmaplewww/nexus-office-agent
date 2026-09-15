@@ -123,6 +123,13 @@ describe("草稿区 HTTP 契约（E-164）", () => {
     const after = await (await describeDraft(getRequest(`http://localhost/api/v1/knowledge/drafts/${draft.id}`, cookie), { params: Promise.resolve({ id: draft.id }) })).json();
     expect(after.data.draft).toMatchObject({ status: "promoted", promotedDocumentId: data.documentId });
 
+    // 界面上的「待确认草稿」页签靠这个过滤：入库后的草稿**不能**再出现在待确认列表里
+    // （否则已入库的东西看起来还在等人确认，角标数字也会变成"一共写过几份草稿"）。
+    const pendingList = await (await listDrafts(getRequest("http://localhost/api/v1/knowledge/drafts?status=draft", cookie))).json();
+    expect(pendingList.data.drafts.map((item: { id: string }) => item.id)).not.toContain(draft.id);
+    const promotedList = await (await listDrafts(getRequest("http://localhost/api/v1/knowledge/drafts?status=promoted", cookie))).json();
+    expect(promotedList.data.drafts.map((item: { id: string }) => item.id)).toContain(draft.id);
+
     const again = await promoteDraft(jsonRequest(`http://localhost/api/v1/knowledge/drafts/${draft.id}/promote`, { confirmed: true }, cookie), { params: Promise.resolve({ id: draft.id }) });
     expect(again.status).toBe(409);
   });

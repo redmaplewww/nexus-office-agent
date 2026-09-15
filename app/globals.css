@@ -192,6 +192,21 @@
 .library-item-actions button,.library-item-actions a { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--ink-2); font-size: 10px; font-weight: 700; text-decoration: none; cursor: pointer; }
 .library-item-actions a { border-color: var(--teal-dark); color: var(--teal-dark); }
 .library-detail-summary { margin: 10px 0 0; color: var(--ink-2); font-size: 11px; line-height: 1.6; }
+/* 草稿区（E-167）：待确认草稿页签、确认入库面板与草稿卡片。 */
+.library-tabs { display: flex; gap: 6px; margin: 12px 0 0; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.library-tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--ink-3); font-size: 11px; font-weight: 700; cursor: pointer; }
+.library-tabs button b { padding: 1px 6px; border-radius: 999px; background: var(--paper-muted); color: var(--ink-3); font: 700 9px/1.5 var(--font-mono); }
+.library-tabs button.is-active { border-color: var(--line); background: var(--paper-raised); color: var(--ink); }
+.library-tabs button.is-active b { background: var(--teal-dark); color: white; }
+.library-drafts-intro { margin: 12px 0; }
+.library-draft-facts { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--line); }
+.library-draft-facts > div { padding: 9px 11px; background: var(--paper); }
+.library-draft-facts span { display: block; color: var(--ink-3); font-size: 9px; }
+.library-draft-facts strong { display: block; margin-top: 5px; font-size: 11px; }
+.library-draft { border-style: dashed; }
+.library-draft-preview { max-height: 3.2em; overflow: hidden; color: var(--ink-3); }
+.library-draft-expiry { background: #fdf3e3 !important; color: #8a5a12 !important; }
+.library-draft-text { max-height: 260px; margin: 6px 0 0; padding: 10px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink-2); font: 400 10.5px/1.7 var(--font-mono); white-space: pre-wrap; }
 .library-detail-scope { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1px; margin: 12px 0; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--line); }
 .library-detail-scope > div { padding: 9px 11px; background: var(--paper); }
 .library-detail-scope span { display: block; color: var(--ink-3); font-size: 9px; }
