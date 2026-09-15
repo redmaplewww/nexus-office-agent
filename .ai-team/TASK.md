@@ -35,7 +35,8 @@
 - [x] P4 第二半：提醒挂常驻调度 + 以「系统」署名 + 提醒到人（用户确认"以系统署名"）。新增 Durable Worker 角色 `task-reminder`（活跃租户枚举 + 心跳 + SIGTERM 排空 + 按租户间隔节流 + 重叠保护），`0050` 迁移放宽 `worker_heartbeats.role` 并为池消息/通知/消息事件增加 `author_type`/`actor_type` 与署名- ID 互斥约束；`runScheduledReminderScan` 系统入口以 `system` 署名写池消息/通知/事件并直达负责人（阻塞升级同时到发布人），重复扫描由确定性 ID 幂等；`scripts/task-reminder.ts` 改为复用同一入口并默认遍历活跃租户（移除 `--watch`）。
 - [x] P4 第二半收尾：周期摘要并入常驻调度（用户要求"把这半收干净"）。`generateScheduledSummary({ tenantId, scope })` 生成**租户级**日报/周报（在办按状态分布、逾期/临期计数、本周期完成与取消、逾期最长三条），以 `system` 署名发公司消息池，消息 ID 由「作用域 + 周期」确定（`task-summary:tenant:{scope}:{periodKey}`）；worker 按周期键每周期只发一次（跨进程靠确定性 ID 兜底），`TASK_SUMMARY_SCOPE=daily|weekly`、`TASK_SUMMARY_ENABLED=false` 可配置/关闭；替换掉原来只服务脚本、用开发身份、把个人视图广播到公司池的 `generatePeriodicSummary`；`scripts/task-summary.ts` 改为同一系统入口并默认遍历活跃租户（移除 `--watch`）。
 - [x] project-to-act 台账同步：本批 P0/P1/P2/P3、成员管理、入职登记、停用进入权、重新启用、台账门禁、离职名单可见性与 P4（站内通知 + 提醒常驻调度 + 周期摘要 + 端到端实测）已补记 `PROJECT_PROGRESS.md`（E-139～E-152）、`PROJECT_FEATURES.md`（F-091～F-103）、`PROJECT_VERSIONS.md` 与 `PROJECT_ACCEPTANCE.md`。
-- [ ] P3 后续与 P4/P5 剩余项：子任务证据附件上传（决策点 6 补件）、通知的外部通道（飞书/钉钉/企微/短信/邮件）与 Web Push、通知偏好/免打扰/留存清理、token 级流式输出仍待产品排期（站内通知、提醒常驻调度、周期摘要、对话体验与纪要导入已完成，见 E-149～E-156）。
+- [ ] P3 后续与 P4/P5 剩余项：子任务证据附件上传（决策点 6 补件）、通知偏好/免打扰设置界面、token 级流式的按句合并优化仍待产品排期（站内通知、提醒常驻调度、周期摘要、留存清理、外部通道、对话体验、纪要导入、企业信息库均已交付，见 E-149～E-163）。
+- [x] 文件读写门禁内核（E-163 第一批，用户"按推荐来"）：新增纯函数内核 `decideFileAccess()`（三态 `auto|ask|deny` + `FileDenyReason` 拒绝码 + `FileRef` 统一引用覆盖四个文件域 + 12 条有序规则 + 动作风险分层 R0–R3），`KnowledgeService.canRead` 改为调用它，使检索/详情/下载共用一份语义；关键语义：受限级 Agent 一律拒/人在适用范围内可读、部门岗位解析不到即不匹配、企业库草稿仅负责人、**Agent 不得直接写企业库**、保护引用任何身份全拒；文档 `docs/26-file-access-and-workspace.md`。验证：门禁单测 16 项 + 知识相关回归 42 项全绿 + 全量 155 文件 715 项通过。**顺带修掉既有测试时间炸弹**（写死 `2026-09-11` 被真实时间越过 → `WORK_PACKAGE_DUE_AT_IN_PAST`，改为锚在真实"现在"）。遗留：草稿区（表/存储/工具）、读工具与截断告知、入库归档确认链路与授权凭证、对话内附件、配额与到期提醒。
 
 ## Invariants
 

@@ -8,6 +8,19 @@ import { createDevelopmentRequestContext, DEMO_MANAGER_ID, DEMO_TENANT_ID } from
 
 const options = { ...DEFAULT_TASK_REMINDER_OPTIONS, intervalMs: 60_000, dueSoonHours: 72, blockedEscalationHours: 24, timeoutMs: 5_000 };
 
+/**
+ * 测试基准时间**锚在真实"现在"**上，而不是写死日期。
+ *
+ * 背景：`publishMission` 有"截止时间不能是过去"的闸门（E-152），写死的 2026-09-11 一旦被真实时间越过，
+ * 整套用例会集体报 `WORK_PACKAGE_DUE_AT_IN_PAST`（时间炸弹）。逾期/阻塞场景仍然靠**推进扫描时钟**制造，
+ * 不靠写死过去时间。
+ */
+const NOW = new Date();
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const at = (offsetMs: number) => new Date(NOW.getTime() + offsetMs);
+const iso = (offsetMs: number) => at(offsetMs).toISOString();
+
 async function fixture() {
   const repository = new InMemoryTaskCommandRepository();
   const service = new TaskCommandService(repository);
@@ -24,7 +37,7 @@ async function publishDueTask(service: TaskCommandService, publisher: ReturnType
     title: "值班巡检",
     objective: "完成本周值班巡检并留痕。",
     priority: "high",
-    dueAt: "2026-12-31T10:00:00.000Z",
+    dueAt: iso(90 * DAY_MS),
     packages: [{
       title: "巡检机房",
       description: "按清单巡检并留痕。",
@@ -34,7 +47,7 @@ async function publishDueTask(service: TaskCommandService, publisher: ReturnType
       assigneeId: DEMO_PRODUCT_OWNER_ID,
       priority: "high",
       dueAt,
-      startedAt: "2026-08-01T00:00:00.000Z",
+      startedAt: iso(-30 * DAY_MS),
       estimatedDays: 7,
       capacityPoints: 2,
     }],
@@ -45,8 +58,8 @@ async function publishDueTask(service: TaskCommandService, publisher: ReturnType
 describe("P4 定时提醒常驻调度", () => {
   it("以系统身份扫描：池消息与通知都不冒名任何同事", async () => {
     const { service, publisher, assignee, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
-    const result = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: new Date("2026-09-10T09:00:00.000Z") });
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
+    const result = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: NOW });
 
     expect(result.attribution).toBe("system");
     expect(result.candidates).toBe(1);
@@ -65,8 +78,8 @@ describe("P4 定时提醒常驻调度", () => {
 
   it("重复扫描不会重复提醒（确定性幂等键）", async () => {
     const { service, publisher, assignee, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
+    const now = NOW;
     const first = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now });
     const second = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now });
 
@@ -82,9 +95,9 @@ describe("P4 定时提醒常驻调度", () => {
 
   it("逾期与阻塞升级分别提醒负责人，阻塞同时提醒发布人", async () => {
     const { service, publisher, assignee, conversation } = await fixture();
-    const task = await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
+    const task = await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
     // 先逾期：截止已过
-    const overdue = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: new Date("2026-09-15T09:00:00.000Z") });
+    const overdue = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: at(3 * DAY_MS) });
     expect(overdue.created).toBe(1);
     const overdueNotification = (await service.notifications(assignee, {})).notifications.find((item) => item.kind === "task_overdue")!;
     expect(overdueNotification.body).toContain("已逾期");
@@ -92,7 +105,7 @@ describe("P4 定时提醒常驻调度", () => {
     const started = await service.transitionPackage(assignee, task.id, { expectedVersion: task.version, nextStatus: "in_progress" });
     const blocked = await service.transitionPackage(assignee, task.id, { expectedVersion: started.version, nextStatus: "blocked", blockedReason: "等待客户提供机房门禁权限" });
     expect(blocked.status).toBe("blocked");
-    const escalation = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: new Date("2026-09-17T09:00:00.000Z") });
+    const escalation = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: at(5 * DAY_MS) });
     expect(escalation.created).toBe(1);
     const assigneeBlocked = (await service.notifications(assignee, {})).notifications.filter((item) => item.kind === "task_blocked");
     const publisherBlocked = (await service.notifications(publisher, {})).notifications.filter((item) => item.kind === "task_blocked");
@@ -108,14 +121,14 @@ describe("P4 定时提醒常驻调度", () => {
       title: "公开承接巡检",
       objective: "等待任一成员承接。",
       priority: "medium",
-      dueAt: "2026-12-31T10:00:00.000Z",
+      dueAt: iso(90 * DAY_MS),
       packages: [{
         title: "公开巡检包", description: "无人承接前的公开任务。", acceptanceCriteria: "有人承接后执行。", requiredSkills: ["运营"],
-        assignmentMode: "open_claim", priority: "medium", dueAt: "2026-09-11T10:00:00.000Z",
-        startedAt: "2026-08-01T00:00:00.000Z", estimatedDays: 7, capacityPoints: 1,
+        assignmentMode: "open_claim", priority: "medium", dueAt: iso(25 * HOUR_MS),
+        startedAt: iso(-30 * DAY_MS), estimatedDays: 7, capacityPoints: 1,
       }],
     });
-    const result = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: new Date("2026-09-10T09:00:00.000Z") });
+    const result = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now: NOW });
     expect(result.created).toBe(1);
     expect(result.notificationsCreated).toBe(0);
     expect((await service.notifications(publisher, {})).notifications).toEqual([]);
@@ -123,8 +136,8 @@ describe("P4 定时提醒常驻调度", () => {
 
   it("人工触发的扫描仍按调用人署名，且以 Agent 语义写池消息", async () => {
     const { service, publisher, assignee, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
-    const result = await service.runReminderScan(publisher, { now: "2026-09-10T09:00:00.000Z" });
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
+    const result = await service.runReminderScan(publisher, { now: NOW.toISOString() });
     expect(result.attribution).toBe("user");
     const reminder = (await service.workspace(publisher)).messagePools.flatMap((item) => item.messages).find((item) => item.subject.includes("巡检机房"))!;
     expect(reminder).toMatchObject({ authorType: "user", authorId: DEMO_MANAGER_ID, source: "agent" });
@@ -134,9 +147,9 @@ describe("P4 定时提醒常驻调度", () => {
 
   it("worker 按租户间隔节流，扫过的租户在间隔内返回 idle，排空后不再扫描", async () => {
     const { service, publisher, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
     const worker = new TaskReminderWorker(service, options);
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const now = NOW;
 
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", now)).toEqual({ role: "task-reminder", status: "succeeded" });
     // 同一租户在间隔内不再扫描
@@ -151,10 +164,10 @@ describe("P4 定时提醒常驻调度", () => {
 
   it("周期摘要按周期键每个周期只发一条，跨周期后重新发布", async () => {
     const { service, publisher, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
     const worker = new TaskReminderWorker(service, { ...options, summary: { enabled: true, scope: "daily" } });
 
-    const day1 = new Date("2026-09-10T09:00:00.000Z");
+    const day1 = NOW;
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", day1)).toEqual({ role: "task-reminder", status: "succeeded" });
     const summaries = async () => (await service.workspace(publisher)).messagePools.flatMap((item) => item.messages).filter((item) => item.subject.includes("工作进度摘要"));
     const first = await summaries();
@@ -167,15 +180,15 @@ describe("P4 定时提醒常驻调度", () => {
     expect(await summaries()).toHaveLength(1);
 
     // 进入下一个周期后重新发布一条
-    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", new Date("2026-09-11T09:00:00.000Z"))).toEqual({ role: "task-reminder", status: "succeeded" });
+    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", at(DAY_MS))).toEqual({ role: "task-reminder", status: "succeeded" });
     expect(await summaries()).toHaveLength(2);
   });
 
   it("可以用 TASK_SUMMARY_ENABLED 关闭周期摘要（只跑提醒）", async () => {
     const { service, publisher, conversation } = await fixture();
-    await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
+    await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
     const worker = new TaskReminderWorker(service, { ...options, summary: { enabled: false, scope: "daily" } });
-    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", new Date("2026-09-10T09:00:00.000Z"))).toEqual({ role: "task-reminder", status: "succeeded" });
+    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", NOW)).toEqual({ role: "task-reminder", status: "succeeded" });
     const messages = (await service.workspace(publisher)).messagePools.flatMap((item) => item.messages);
     expect(messages.some((item) => item.subject.includes("工作进度摘要"))).toBe(false);
     expect(messages.some((item) => item.subject.includes("任务临期提醒"))).toBe(true);
@@ -188,7 +201,7 @@ describe("P4 定时提醒常驻调度", () => {
       pruneNotifications: async () => { throw new Error("RETENTION_FAILED"); },
     } as unknown as TaskCommandService;
     const worker = new TaskReminderWorker(failing, options);
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const now = NOW;
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", now)).toEqual({ role: "task-reminder", status: "failed" });
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", new Date(now.getTime() + 1_000))).toEqual({ role: "task-reminder", status: "failed" });
   });
@@ -198,14 +211,14 @@ describe("P4 定时提醒常驻调度", () => {
     const service = new TaskCommandService(repository, { ...DEFAULT_NOTIFICATION_RETENTION_OPTIONS, readDays: 30, maxAgeDays: 365, batchSize: 10 });
     const publisher = createDevelopmentRequestContext("retention-worker");
     const conversation = (await service.workspace(publisher)).conversation;
-    const task = await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
+    const task = await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
     const seedNotification = (id: string, createdAt: string, readAt?: string) => repository.saveNotifications([{
       id, tenantId: DEMO_TENANT_ID, recipientId: DEMO_PRODUCT_OWNER_ID, actorType: "system",
       kind: "task_due_soon", title: "任务临期：巡检机房", body: "约 1.0 天后到期，请及时推进。",
       refType: "work_package", refId: task.id, packageId: task.id, sourceEventId: `retention-seed:${id}`,
       createdAt, readAt,
     }]);
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const now = NOW;
     const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000).toISOString();
     await seedNotification("old-read", daysAgo(40), daysAgo(39));
     await seedNotification("fresh-unread", daysAgo(1));
@@ -219,7 +232,7 @@ describe("P4 定时提醒常驻调度", () => {
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", now)).toEqual({ role: "task-reminder", status: "succeeded" });
     expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", new Date(now.getTime() + 60_000))).toEqual({ role: "task-reminder", status: "idle" });
     // 跨天后重新执行一次，没有候选也不报错。
-    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", new Date("2026-09-11T09:00:00.000Z"))).toEqual({ role: "task-reminder", status: "succeeded" });
+    expect(await worker.processTenant(DEMO_TENANT_ID, "worker-1", at(DAY_MS))).toEqual({ role: "task-reminder", status: "succeeded" });
     expect(await remaining()).toContain("fresh-unread");
     expect(await remaining()).not.toContain("old-read");
   });
@@ -236,8 +249,8 @@ describe("P4 定时提醒常驻调度", () => {
     const service = new TaskCommandService(repository, { ...DEFAULT_NOTIFICATION_RETENTION_OPTIONS, readDays: 30, maxAgeDays: 365, batchSize: 10 });
     const publisher = createDevelopmentRequestContext("retention-retry");
     const conversation = (await service.workspace(publisher)).conversation;
-    const task = await publishDueTask(service, publisher, conversation.id, "2026-09-11T10:00:00.000Z");
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const task = await publishDueTask(service, publisher, conversation.id, iso(25 * HOUR_MS));
+    const now = NOW;
     await repository.saveNotifications([{
       id: "old-read", tenantId: DEMO_TENANT_ID, recipientId: DEMO_PRODUCT_OWNER_ID, actorType: "system",
       kind: "task_due_soon", title: "任务临期：巡检机房", body: "约 1.0 天后到期，请及时推进。",

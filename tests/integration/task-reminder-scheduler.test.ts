@@ -9,6 +9,17 @@ import type { DatabaseExecutor, SqlPrimitive, TransactionalDatabase } from "@/sr
 import { createDevelopmentRequestContext, DEMO_MANAGER_ID, DEMO_TENANT_ID } from "@/src/platform/context/development-context";
 
 const MEMBER_ID = "10000000-0000-4000-8000-000000000003";
+
+/**
+ * 测试基准时间锚在真实"现在"：`publishMission` 有"截止时间不能是过去"的闸门（E-152），
+ * 写死日期会被真实时间越过并让整套用例集体失败。逾期/跨周期场景靠推进时钟制造。
+ */
+const NOW = new Date();
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const at = (offsetMs: number) => new Date(NOW.getTime() + offsetMs);
+const iso = (offsetMs: number) => at(offsetMs).toISOString();
+const periodKeyOf = (date: Date) => date.toISOString().slice(0, 10);
 const MIGRATIONS = [
   "0001_foundation.sql", "0002_management_loop.sql", "0003_agent_platform.sql", "0004_connector_platform.sql",
   "0005_workflow_knowledge.sql", "0006_strategy_organization_talent.sql", "0007_client_platform.sql",
@@ -53,15 +64,15 @@ describe("Postgres 定时提醒调度", () => {
       title: "调度提醒验证",
       objective: "验证常驻调度器以系统身份写入提醒。",
       priority: "high",
-      dueAt: "2026-12-31T10:00:00.000Z",
+      dueAt: iso(90 * DAY_MS),
       packages: [{
         title: "机房巡检", description: "按清单巡检。", acceptanceCriteria: "记录完整。", requiredSkills: ["运营"],
-        assignmentMode: "direct", assigneeId: MEMBER_ID, priority: "high", dueAt: "2026-09-11T10:00:00.000Z",
-        startedAt: "2026-08-01T00:00:00.000Z", estimatedDays: 7, capacityPoints: 2,
+        assignmentMode: "direct", assigneeId: MEMBER_ID, priority: "high", dueAt: iso(25 * HOUR_MS),
+        startedAt: iso(-30 * DAY_MS), estimatedDays: 7, capacityPoints: 2,
       }],
     })).packages[0];
 
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const now = NOW;
     const first = await service.runScheduledReminderScan({ tenantId: DEMO_TENANT_ID, now });
     expect(first).toMatchObject({ attribution: "system", created: 1, notificationsCreated: 1 });
 
@@ -109,16 +120,16 @@ describe("Postgres 定时提醒调度", () => {
       title: "摘要验证",
       objective: "验证常驻调度的租户级摘要。",
       priority: "high",
-      dueAt: "2026-12-31T10:00:00.000Z",
+      dueAt: iso(90 * DAY_MS),
       packages: [{
         title: "摘要包", description: "摘要用。", acceptanceCriteria: "摘要包含在办与风险。", requiredSkills: ["交付"],
-        assignmentMode: "direct", assigneeId: MEMBER_ID, priority: "high", dueAt: "2026-09-11T10:00:00.000Z",
-        startedAt: "2026-08-01T00:00:00.000Z", estimatedDays: 7, capacityPoints: 2,
+        assignmentMode: "direct", assigneeId: MEMBER_ID, priority: "high", dueAt: iso(25 * HOUR_MS),
+        startedAt: iso(-30 * DAY_MS), estimatedDays: 7, capacityPoints: 2,
       }],
     });
-    const now = new Date("2026-09-10T09:00:00.000Z");
+    const now = NOW;
     const first = await service.generateScheduledSummary({ tenantId: DEMO_TENANT_ID, now });
-    expect(first).toMatchObject({ scope: "daily", periodKey: "2026-09-10", created: true, attribution: "system" });
+    expect(first).toMatchObject({ scope: "daily", periodKey: periodKeyOf(NOW), created: true, attribution: "system" });
     expect(first.summary).toContain("在办任务");
 
     const row = (await database.query<{ author_type: string; author_id: string | null; source: string; subject: string; content: string }>(
@@ -135,9 +146,9 @@ describe("Postgres 定时提醒调度", () => {
     expect((await database.query<{ count: string }>("SELECT count(*)::text AS count FROM work_pool_messages WHERE tenant_id=$1 AND subject LIKE '工作进度摘要%'", [DEMO_TENANT_ID])).rows[0].count).toBe("1");
 
     // 下一个周期（次日）会再发一条
-    const nextDay = await service.generateScheduledSummary({ tenantId: DEMO_TENANT_ID, now: new Date("2026-09-11T09:00:00.000Z") });
+    const nextDay = await service.generateScheduledSummary({ tenantId: DEMO_TENANT_ID, now: at(DAY_MS) });
     expect(nextDay.created).toBe(true);
-    expect(nextDay.periodKey).toBe("2026-09-11");
+    expect(nextDay.periodKey).toBe(periodKeyOf(at(DAY_MS)));
   });
 
   it("heartbeat 接受 task-reminder 角色，且系统署名的约束互斥生效", async () => {

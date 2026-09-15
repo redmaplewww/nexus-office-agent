@@ -3,6 +3,7 @@ import { evaluateAccess } from "@/src/modules/authorization/domain/policy";
 import type { RequestContext } from "@/src/platform/context/request-context";
 import type { FileObjectStore } from "@/src/platform/storage/file-store";
 import type { KnowledgeRepository } from "@/src/modules/knowledge/application/contracts";
+import { decideFileAccess, fileRefFromDocument } from "@/src/modules/knowledge/domain/file-access";
 import type { Document, DocumentAccess, DocumentCategory, DocumentKind, DocumentVersion, KnowledgeCitation, KnowledgeItem } from "@/src/modules/knowledge/domain/document";
 
 function digest(value: string) {
@@ -55,33 +56,20 @@ function matchesApplicability(access: DocumentAccess, actor: ActorApplicability 
   };
 }
 
-function explicitlyAllowed(context: RequestContext, access: DocumentAccess, actor?: ActorApplicability): boolean {
-  if (access.ownerId === context.actorId || access.allowedUserIds.includes(context.actorId)) return true;
-  if (access.classification === "restricted") return false;
-  if (access.allowedRoleCodes.some((role) => context.roles.includes(role))) return true;
-  if (access.projectIds.some((projectId) => context.dataScopes.some((scope) => scope.type === "project" && scope.projectIds.includes(projectId)))) return true;
-  const applicable = matchesApplicability(access, actor);
-  return applicable.orgUnit || applicable.position;
-}
-
+/**
+ * 可见性判定**统一走门禁内核**（E-163）：`canRead` 只回答"读得到/读不到"，
+ * 判定语义（租户、权限、数据范围、密级、适用范围、状态、有效期）全部由 `decideFileAccess` 决定，
+ * 这样检索、详情、下载三条路径不会各写一套规则。
+ */
 function canRead(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): boolean {
   if (forAgent && !document.access.agentIndexingAllowed) return false;
-  const policy = evaluateAccess({
+  return decideFileAccess({
     context,
-    action: "read",
-    resource: {
-      tenantId: document.tenantId,
-      type: "document",
-      id: document.id,
-      ownerId: document.ownerId,
-      projectId: document.access.projectIds[0],
-      classification: document.classification,
-      state: document.status,
-    },
-  });
-  if (!policy.allowed || document.status !== "published") return false;
-  if (document.classification === "public" || document.classification === "internal") return true;
-  return explicitlyAllowed(context, document.access, actor);
+    ref: fileRefFromDocument(document),
+    action: forAgent ? "read_content" : "read_meta",
+    applicability: actor,
+    byAgent: forAgent,
+  }).decision !== "deny";
 }
 
 function accessBasis(context: RequestContext, document: Document, forAgent: boolean, actor?: ActorApplicability): KnowledgeCitation["accessBasis"] | null {
