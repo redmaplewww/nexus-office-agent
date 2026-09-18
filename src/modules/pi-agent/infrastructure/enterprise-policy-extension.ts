@@ -38,7 +38,7 @@ function riskForTool(record: PiSession, toolName: string): PiRiskLevel | undefin
   const binding = record.mcpBindings.find((item) => item.exposedName === toolName);
   if (binding) return binding.riskLevel;
   if (toolName === "workspace_read" || toolName === "workspace_list") return "R0";
-  if (toolName === "workspace_write" || toolName === "workspace_apply_patch") return "R1";
+  if (toolName === "workspace_write" || toolName === "workspace_apply_patch") return "R2";
   if (toolName === "workspace_run") return record.profile === "release" ? "R3" : "R2";
   return undefined;
 }

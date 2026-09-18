@@ -13,6 +13,7 @@ import type {
   PiSandboxUsage,
   PiWorkspaceMount,
   PiEgressDestination,
+  PiSandboxMutationOptions,
 } from "@/src/modules/pi-agent/domain/contracts";
 import { defaultEgressPolicyCompiler } from "@/src/modules/pi-agent/application/sandbox-policy";
 import { DEFAULT_PI_SANDBOX_LIMITS } from "@/src/modules/pi-agent/application/sandbox-orchestrator";
@@ -480,8 +481,8 @@ export class FirecrackerSandboxBackend implements PiSandboxSupervisorBackend {
   }
   async read(sandbox: PiSandbox, pathValue: string): Promise<PiSandboxFile> { assertGuestPath(pathValue); return (await this.state(sandbox)).agent.read(pathValue); }
   async list(sandbox: PiSandbox, pathValue: string): Promise<string[]> { assertGuestPath(pathValue); return (await this.state(sandbox)).agent.list(pathValue); }
-  async write(sandbox: PiSandbox, pathValue: string, content: string): Promise<PiSandboxFile> { assertGuestPath(pathValue); assertGuestText(content); return (await this.state(sandbox)).agent.write(pathValue, content); }
-  async applyPatch(sandbox: PiSandbox, pathValue: string, oldText: string, newText: string): Promise<PiSandboxFile> { assertGuestPath(pathValue); assertGuestText(oldText); assertGuestText(newText); return (await this.state(sandbox)).agent.applyPatch(pathValue, oldText, newText); }
+  async write(sandbox: PiSandbox, pathValue: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { assertGuestPath(pathValue); assertGuestText(content); return (await this.state(sandbox)).agent.write(pathValue, content, options); }
+  async applyPatch(sandbox: PiSandbox, pathValue: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { assertGuestPath(pathValue); assertGuestText(oldText); assertGuestText(newText); return (await this.state(sandbox)).agent.applyPatch(pathValue, oldText, newText, options); }
   async run(sandbox?: PiSandbox, command?: string, signal?: AbortSignal): Promise<PiSandboxResult> {
     if (!sandbox || command === undefined) throw new Error("PI_SANDBOX_INPUT_INVALID");
     assertCommand(command);

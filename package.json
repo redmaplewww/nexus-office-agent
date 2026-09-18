@@ -27,9 +27,13 @@
     "test:performance": "vitest run tests/performance",
     "test:watch": "vitest",
     "db:migrate": "tsx scripts/migrate.ts",
+    "db:seed:development": "tsx scripts/seed-development-data.ts",
     "ops:backup": "tsx scripts/backup.ts",
     "ops:restore": "tsx scripts/restore.ts",
-    "ops:smoke": "tsx scripts/http-performance-smoke.ts"
+    "ops:smoke": "tsx scripts/http-performance-smoke.ts",
+      "task:reminder": "tsx scripts/task-reminder.ts",
+      "task:summary": "tsx scripts/task-summary.ts",
+      "task:notifications:prune": "tsx scripts/task-notification-prune.ts"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "0.84.2",
@@ -48,7 +52,7 @@
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "ajv": "6.12.6",
+    "ajv": "6.15.0",
     "eslint": "9.39.1",
     "eslint-config-next": "16.2.12",
     "tsx": "4.23.5",

@@ -1,6 +1,9 @@
 import { ManagementContextProvider } from "@/src/modules/agent/application/context-provider";
 import { registerManagementTools } from "@/src/modules/agent/application/management-tools";
+import { registerKnowledgeFileTools } from "@/src/modules/agent/application/knowledge-file-tools";
 import { AgentOrchestrator } from "@/src/modules/agent/application/orchestrator";
+import type { ChatAttachmentPort } from "@/src/modules/agent/application/orchestrator";
+import { createChatAttachmentResolver, renderChatAttachments } from "@/src/modules/knowledge/application/chat-attachments";
 import { InMemoryAgentStore } from "@/src/modules/agent/application/store";
 import type { AgentStore } from "@/src/modules/agent/application/store";
 import { PostgresAgentStore } from "@/src/modules/agent/infrastructure/postgres-agent-store";
@@ -16,17 +19,24 @@ import { createPostgresDatabase } from "@/src/platform/database/postgres";
 import { getAgentMemoryService } from "@/src/modules/agent-memory/runtime";
 import { registerAgentMemoryTools } from "@/src/modules/agent-memory/application/agent-tools";
 import { registerOfficeReadTools } from "@/src/modules/agent/application/office-read-tools";
+import { TaskDraftService } from "@/src/modules/agent/application/task-draft";
+import { registerTaskDraftTools } from "@/src/modules/agent/application/task-draft-tools";
+import { registerMemberDirectoryTools } from "@/src/modules/organization/application/member-directory-agent-tools";
+import { getMemberDirectoryService } from "@/src/modules/organization/runtime";
 import { getEnterpriseGovernanceService } from "@/src/modules/enterprise-governance/runtime";
 import { getEnterpriseIntelligenceService } from "@/src/modules/enterprise-intelligence/runtime";
 import { getGovernanceRuntime } from "@/src/modules/governance-workspace/runtime";
+import { moduleRuntime } from "@/src/platform/runtime/module-runtime";
 
-const runtime = globalThis as typeof globalThis & {
-  __nexusAgentRuntimeVersion?: number;
-  __nexusAgentStore?: AgentStore;
-  __nexusAgentOrchestrator?: AgentOrchestrator;
-  __nexusAgentTools?: ToolRegistry;
-  __nexusAgentSkills?: SkillRegistry;
+type AgentRuntimeBundle = {
+  orchestrator: AgentOrchestrator;
+  tools: ToolRegistry;
+  skills: SkillRegistry;
+  store: AgentStore;
+  taskDraft: TaskDraftService;
 };
+
+const runtimeGeneration = Symbol("agent");
 
 export function createRuntimeModelGateway(): ModelGateway {
   if (process.env.NEXUS_MODEL_MODE === "disabled") return new UnavailableModelGateway();
@@ -38,43 +48,65 @@ export function createRuntimeModelGateway(): ModelGateway {
     : new UnavailableModelGateway();
 }
 
+function buildAgentRuntime(): AgentRuntimeBundle {
+  const management = getManagementLoopService();
+  const taskCommand = getTaskCommandService();
+  const memory = getAgentMemoryService();
+  const tools = new ToolRegistry();
+  registerManagementTools(tools, management);
+  registerAgentMemoryTools(tools, memory);
+  const governanceWorkspace = getGovernanceRuntime();
+  registerOfficeReadTools(tools, {
+    governance: getEnterpriseGovernanceService(), intelligence: getEnterpriseIntelligenceService(),
+    knowledge: governanceWorkspace.knowledge, meetings: governanceWorkspace.meetings, workflow: governanceWorkspace.workflow,
+  });
+  // E-165：企业信息库的读与起草（草稿区）接到工作会话 Agent 上。
+  registerKnowledgeFileTools(tools, { knowledge: governanceWorkspace.knowledge, drafts: governanceWorkspace.drafts });
+  registerTaskCommandTools(tools, taskCommand);
+  registerMemberDirectoryTools(tools, getMemberDirectoryService());
+  registerWecomAccessControlTools(tools, getWecomAccessControlService());
+  registerWecomApplicationMessageTools(tools, getWecomApplicationMessageService());
+  const skills = createDefaultSkillRegistry();
+  const store = process.env.DATABASE_URL
+    ? new PostgresAgentStore(createPostgresDatabase(process.env.DATABASE_URL))
+    : new InMemoryAgentStore();
+  const model = createRuntimeModelGateway();
+  const taskDraft = new TaskDraftService(model);
+  registerTaskDraftTools(tools, taskDraft);
+  /**
+   * 附件端口（E-168）：agent 只依赖"给我一份能读的判断"这个契约，具体判定（草稿区门禁、
+   * 内容摘要校验、访问账本）留在 knowledge 侧。这里从唯一运行时取两个服务并组装。
+   */
+  const attachments: ChatAttachmentPort = {
+    resolve: createChatAttachmentResolver(governanceWorkspace.drafts),
+    render: renderChatAttachments,
+  };
+  const orchestrator = new AgentOrchestrator(
+    store,
+    new ManagementContextProvider(management, taskCommand, memory),
+    model,
+    tools,
+    skills,
+    taskCommand,
+    memory,
+    attachments,
+  );
+  return { orchestrator, tools, skills, store, taskDraft };
+}
+
+export function getAgentRuntime(): AgentRuntimeBundle {
+  return moduleRuntime("agent", runtimeGeneration, buildAgentRuntime);
+}
+
 export function getAgentOrchestrator(): AgentOrchestrator {
-  if (runtime.__nexusAgentRuntimeVersion !== 9) {
-    const management = getManagementLoopService();
-    const taskCommand = getTaskCommandService();
-    const memory = getAgentMemoryService();
-    const tools = new ToolRegistry();
-    registerManagementTools(tools, management);
-    registerAgentMemoryTools(tools, memory);
-    const governanceWorkspace = getGovernanceRuntime();
-    registerOfficeReadTools(tools, {
-      governance: getEnterpriseGovernanceService(), intelligence: getEnterpriseIntelligenceService(),
-      knowledge: governanceWorkspace.knowledge, meetings: governanceWorkspace.meetings, workflow: governanceWorkspace.workflow,
-    });
-    registerTaskCommandTools(tools, taskCommand);
-    registerWecomAccessControlTools(tools, getWecomAccessControlService());
-    registerWecomApplicationMessageTools(tools, getWecomApplicationMessageService());
-    const skills = createDefaultSkillRegistry();
-    runtime.__nexusAgentStore = process.env.DATABASE_URL
-      ? new PostgresAgentStore(createPostgresDatabase(process.env.DATABASE_URL))
-      : new InMemoryAgentStore();
-    runtime.__nexusAgentTools = tools;
-    runtime.__nexusAgentSkills = skills;
-    runtime.__nexusAgentOrchestrator = new AgentOrchestrator(
-      runtime.__nexusAgentStore,
-      new ManagementContextProvider(management, taskCommand, memory),
-      createRuntimeModelGateway(),
-      tools,
-      skills,
-      taskCommand,
-      memory,
-    );
-    runtime.__nexusAgentRuntimeVersion = 9;
-  }
-  return runtime.__nexusAgentOrchestrator!;
+  return getAgentRuntime().orchestrator;
 }
 
 export function getAgentToolRegistry(): ToolRegistry {
-  getAgentOrchestrator();
-  return runtime.__nexusAgentTools!;
+  return getAgentRuntime().tools;
+}
+
+/** P5：纪要→任务草稿服务（只产草稿，发布仍走 task-command 的正式接口）。 */
+export function getTaskDraftService(): TaskDraftService {
+  return getAgentRuntime().taskDraft;
 }

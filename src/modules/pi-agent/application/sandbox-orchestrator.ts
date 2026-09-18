@@ -10,6 +10,7 @@ import type {
   PiSandboxUsage,
   PiSandboxSpec,
   PiWorkspaceMount,
+  PiSandboxMutationOptions,
 } from "@/src/modules/pi-agent/domain/contracts";
 import { defaultEgressPolicyCompiler } from "@/src/modules/pi-agent/application/sandbox-policy";
 import type { PiRunnerFaultContext, PiRunnerFaultInjector } from "@/src/modules/pi-agent/application/runner-faults";
@@ -250,14 +251,14 @@ export class SandboxOrchestrator {
     return this.provider.list(sandbox, path);
   }
 
-  async write(context: RequestContext, sandbox: PiSandbox, path: string, content: string) {
+  async write(context: RequestContext, sandbox: PiSandbox, path: string, content: string, options?: PiSandboxMutationOptions) {
     await this.requireHandle(context, sandbox);
-    return this.provider.write(sandbox, path, content);
+    return this.provider.write(sandbox, path, content, options);
   }
 
-  async applyPatch(context: RequestContext, sandbox: PiSandbox, path: string, oldText: string, newText: string) {
+  async applyPatch(context: RequestContext, sandbox: PiSandbox, path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions) {
     await this.requireHandle(context, sandbox);
-    return this.provider.applyPatch(sandbox, path, oldText, newText);
+    return this.provider.applyPatch(sandbox, path, oldText, newText, options);
   }
 
   async snapshot(context: RequestContext, sandbox: PiSandbox) {

@@ -268,6 +268,26 @@ export type PiSandboxFile = {
   path: string;
   content: string;
   digest: string;
+  /** Monotonic provider version when the backend can supply one. */
+  version?: number;
+};
+
+export type PiSandboxMutationOptions = {
+  expectedDigest?: string;
+  expectedVersion?: number;
+};
+
+export type PiWorkspaceFileOperation = "list" | "read" | "create" | "replace" | "patch";
+export type PiWorkspaceFileMutationStatus = "applied" | "conflict" | "unknown";
+
+export type PiWorkspaceFileMutationReceipt = {
+  status: PiWorkspaceFileMutationStatus;
+  operation: Exclude<PiWorkspaceFileOperation, "list" | "read">;
+  path: string;
+  beforeDigest?: string;
+  afterDigest?: string;
+  version?: number;
+  failureCode?: string;
 };
 
 export type PiSandboxResult = {
@@ -285,8 +305,8 @@ export interface PiSandboxProvider {
   applyNetworkPolicy(sandbox: PiSandbox, policy: PiCompiledEgressPolicy, signal?: AbortSignal): Promise<void>;
   read(sandbox: PiSandbox, path: string): Promise<PiSandboxFile>;
   list(sandbox: PiSandbox, path: string): Promise<string[]>;
-  write(sandbox: PiSandbox, path: string, content: string): Promise<PiSandboxFile>;
-  applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string): Promise<PiSandboxFile>;
+  write(sandbox: PiSandbox, path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile>;
+  applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile>;
   run(sandbox?: PiSandbox, command?: string, signal?: AbortSignal): Promise<PiSandboxResult>;
   snapshot(sandbox: PiSandbox): Promise<{ files: PiSandboxFile[]; diff: string; digest: string }>;
   collectUsage(sandbox: PiSandbox): Promise<PiSandboxUsage>;

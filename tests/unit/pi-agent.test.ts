@@ -1,6 +1,7 @@
 // Requirements: PR-008, PR-009, SR-001, SR-003, SR-004, SR-006, AC-006, AC-008
 import { describe, expect, it, vi } from "vitest";
 import type { RequestContext } from "@/src/platform/context/request-context";
+import type { PiWorkspaceFileGateway } from "@/src/modules/pi-agent/application/workspace-file-gateway";
 import { assertPiToolAllowed } from "@/src/modules/pi-agent/application/policy";
 import { InMemoryPiSessionStore } from "@/src/modules/pi-agent/infrastructure/in-memory-store";
 import { VirtualSandboxProvider } from "@/src/modules/pi-agent/infrastructure/sandbox";
@@ -29,7 +30,21 @@ describe("Pi enterprise runtime boundaries", () => {
   it("exposes only policy-approved workspace tools to Pi", async () => {
     const provider = new VirtualSandboxProvider();
     const sandbox = await provider.create({ tenantId: "tenant-a", actorId: "actor-a", sessionId: "pi", workspaceId: "workspace", profile: "coding", networkPolicy: "none" });
-    const tools = createPiWorkspaceTools({ context: context(), profile: "coding", sandbox, provider });
+    const gateway: PiWorkspaceFileGateway = {
+      read: (path) => provider.read(sandbox, path),
+      list: (path) => provider.list(sandbox, path ?? ""),
+      write: async (path, content, options) => {
+        const before = await provider.read(sandbox, path).catch(() => undefined);
+        const file = await provider.write(sandbox, path, content, options);
+        return { status: "applied", operation: before ? "replace" : "create", path: file.path, beforeDigest: before?.digest, afterDigest: file.digest, version: file.version };
+      },
+      applyPatch: async (path, oldText, newText, options) => {
+        const before = await provider.read(sandbox, path);
+        const file = await provider.applyPatch(sandbox, path, oldText, newText, options);
+        return { status: "applied", operation: "patch", path: file.path, beforeDigest: before.digest, afterDigest: file.digest, version: file.version };
+      },
+    };
+    const tools = createPiWorkspaceTools({ context: context(), profile: "coding", sandbox, gateway });
     const write = tools.find((tool) => tool.name === "workspace_write");
     const read = tools.find((tool) => tool.name === "workspace_read");
     expect(write).toBeDefined();

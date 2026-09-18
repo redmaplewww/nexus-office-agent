@@ -10,6 +10,12 @@
       "failureMode": "风险、决定、行动或 Outbox 证据没有形成同一条可核验管理闭环。"
     },
     {
+      "requirements": ["PR-001", "MR-006", "MR-023", "AR-003", "AR-007", "AR-010", "AC-002"],
+      "file": "tests/integration/postgres-management-repository.test.ts",
+      "testName": "persists the complete risk-to-decision-to-action-to-evidence chain with outbox and audit facts",
+      "failureMode": "风险、决定、行动、完成证据、责任人、审计或 Outbox 未在 PostgreSQL 中形成可追踪且原子提交的闭环。"
+    },
+    {
       "requirements": ["PR-002", "MR-005"],
       "file": "tests/unit/enterprise-intelligence.test.ts",
       "testName": "records only evidenced metric facts and produces a read-only operating inference",
@@ -100,6 +106,12 @@
       "failureMode": "运行中审批实例漂移到未批准的新流程版本。"
     },
     {
+      "requirements": ["MR-019"],
+      "file": "tests/unit/workflow-governance.test.ts",
+      "testName": "keeps high-risk delegation separated from the requester and requires a running process",
+      "failureMode": "已结束流程仍能委托，或高风险审批通过委托回申请人绕过职责分离。"
+    },
+    {
       "requirements": ["MR-017"],
       "file": "tests/unit/workflow-governance.test.ts",
       "testName": "enforces separation of duties for high-risk requests",
@@ -140,6 +152,24 @@
       "file": "tests/unit/meeting-governance.test.ts",
       "testName": "materializes confirmed decisions and action items exactly once",
       "failureMode": "未确认纪要沉淀正式对象，或重复确认生成重复决定和行动。"
+    },
+    {
+      "requirements": ["MR-023", "MR-025"],
+      "file": "tests/integration/postgres-governance-repositories.test.ts",
+      "testName": "materializes a confirmed meeting outcome idempotently",
+      "failureMode": "会议确认产生的正式决定或行动缺失来源会议、来源决定关联，重启后无法追溯。"
+    },
+    {
+      "requirements": ["PR-006", "SR-002", "SR-006", "AC-007"],
+      "file": "tests/unit/knowledge-permissions.test.ts",
+      "testName": "filters knowledge that is not yet effective or has expired",
+      "failureMode": "未生效或已过期知识仍进入权限感知查询结果。"
+    },
+    {
+      "requirements": ["PR-006", "SR-003", "AC-007"],
+      "file": "tests/unit/knowledge-permissions.test.ts",
+      "testName": "marks retrieved source text as untrusted data",
+      "failureMode": "知识引用缺少原始来源、版本有效时间、访问依据或不可信内容标记。"
     },
     {
       "requirements": ["MR-026", "MR-027", "MR-028", "MR-029"],
@@ -336,8 +366,14 @@
     {
       "requirements": ["MR-034", "MR-035"],
       "file": "tests/unit/management-intelligence.test.ts",
-      "testName": "versions metric semantics and never presents missing or stale data as healthy",
-      "failureMode": "指标口径失去版本控制，或缺失、过期数据仍被包装为健康指标。"
+      "testName": "versions metric semantics and never presents missing, stale, or unverified data as healthy",
+      "failureMode": "指标口径失去版本控制，或缺失、过期、待核验数据仍被包装为健康指标。"
+    },
+    {
+      "requirements": ["MR-035"],
+      "file": "tests/integration/postgres-management-intelligence.test.ts",
+      "testName": "makes missing, unverified, and stale metrics visible in the workspace and cadence briefing",
+      "failureMode": "缺失、待核验或过期指标没有进入管理例外摘要，或会前事实包使用了不一致的质量状态。"
     },
     {
       "requirements": ["MR-036", "MR-037"],

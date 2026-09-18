@@ -31,7 +31,7 @@ class ScriptedModel implements ModelGateway {
 describe("LLM-native Skill and Tool routing", () => {
   it("turns an LLM-selected formal task dispatch into a confirmation gate before any task exists", async () => {
     const context = createDevelopmentRequestContext("native-task-route");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const conversation = (await tasks.workspace(context)).conversation;
     const tools = new ToolRegistry();
@@ -55,7 +55,7 @@ describe("LLM-native Skill and Tool routing", () => {
               acceptanceCriteria: "形成可签字的 PDF 验收包。",
               requiredSkills: ["交付"],
               assignmentMode: "open_claim",
-              priority: "high",
+startedAt: "2030-08-01T00:00:00.000Z", estimatedDays: 7,               priority: "high",
               dueAt: "2030-08-16T10:00:00.000Z",
               capacityPoints: 3,
             }],
@@ -91,7 +91,7 @@ describe("LLM-native Skill and Tool routing", () => {
 
   it("routes an incomplete create request to an editable task template without formal dispatch", async () => {
     const context = createDevelopmentRequestContext("native-template-route");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const conversation = (await tasks.workspace(context)).conversation;
     const tools = new ToolRegistry();
@@ -111,7 +111,7 @@ describe("LLM-native Skill and Tool routing", () => {
 
   it("lets the model place a non-task communication into a visible message pool without a confirmation proposal", async () => {
     const context = createDevelopmentRequestContext("native-message-route");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const conversation = (await tasks.workspace(context)).conversation;
     const tools = new ToolRegistry();
@@ -132,18 +132,18 @@ describe("LLM-native Skill and Tool routing", () => {
 
   it("turns an LLM-selected task handoff into a confirmation proposal while exposing a separate read-only chain tool", async () => {
     const context = createDevelopmentRequestContext("native-handoff-route");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const conversation = (await tasks.workspace(context)).conversation;
     const assigned = (await tasks.publishMission(context, {
       conversationId: conversation.id, title: "客户问题闭环", objective: "持续处理客户验收阶段遗留问题。", priority: "high", dueAt: "2030-08-18T10:00:00.000Z",
-      packages: [{ title: "复现客户问题", description: "整理复现步骤与日志。", acceptanceCriteria: "交付完整的问题复现材料。", requiredSkills: ["产品"], assignmentMode: "direct", assigneeId: DEMO_PRODUCT_OWNER_ID, priority: "high", dueAt: "2030-08-16T10:00:00.000Z", capacityPoints: 2 }],
+      packages: [{ title: "复现客户问题", description: "整理复现步骤与日志。", acceptanceCriteria: "交付完整的问题复现材料。", requiredSkills: ["产品"], startedAt: "2030-08-01T00:00:00.000Z", estimatedDays: 7, assignmentMode: "direct", assigneeId: DEMO_PRODUCT_OWNER_ID, priority: "high", dueAt: "2030-08-16T10:00:00.000Z", capacityPoints: 2 }],
     })).packages[0];
     const tools = new ToolRegistry();
     registerManagementTools(tools, management);
     registerTaskCommandTools(tools, tasks);
     const model = new ScriptedModel([{ content: "", toolCalls: [{ id: "call-handoff-1", name: modelToolName("work.initiate_task_handoff"), arguments: {
-      taskId: assigned.id, expectedVersion: assigned.version, toAssigneeId: DEMO_DELIVERY_OWNER_ID, note: "客户问题已完成初步复现，请接续整理交付证据。", artifactRefs: ["document:reproduction-v1", "file:customer-log.zip"],
+      taskId: assigned.id, expectedVersion: assigned.version, toAssigneeId: DEMO_DELIVERY_OWNER_ID, note: "客户问题已完成初步复现，请接续整理交付证据。", currentProgress: "初步复现已完成，整理交付证据。", completedWork: "初步复现完成。", pendingWork: "交付证据整理。", artifactRefs: ["document:reproduction-v1", "file:customer-log.zip"],
     } }] }]);
     const orchestrator = new AgentOrchestrator(new InMemoryAgentStore(), new ManagementContextProvider(management, tasks), model, tools, createDefaultSkillRegistry(), tasks);
     const run = await orchestrator.createRun(context, { message: "把客户问题交给交付继续处理，复现资料已经在附件里。", conversationId: conversation.id, clientRequestId: "native-handoff-route-001" });
@@ -155,7 +155,7 @@ describe("LLM-native Skill and Tool routing", () => {
   it("does not expose a tool when the actor lacks its permission", async () => {
     const context = createDevelopmentRequestContext("native-permission-filter");
     context.permissions = ["project:read"];
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tools = new ToolRegistry();
     registerManagementTools(tools, management);
     const model = new ScriptedModel([{ content: JSON.stringify({ answer: "当前只能提供分析，不能登记风险。", skillsUsed: ["management-risk"] }) }]);
@@ -167,7 +167,7 @@ describe("LLM-native Skill and Tool routing", () => {
 
   it("binds an omitted conversation id to the primary conversation and captures casual content", async () => {
     const context = createDevelopmentRequestContext("native-casual-memory-route");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const memory = new AgentMemoryService(new InMemoryAgentMemoryRepository());
     const conversation = (await tasks.workspace(context)).conversation;
@@ -193,7 +193,7 @@ describe("LLM-native Skill and Tool routing", () => {
 
   it("keeps the ReAct observation loop intact across a read tool and a final answer", async () => {
     const context = createDevelopmentRequestContext("native-react-loop");
-    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(), new InMemoryEventStore());
+    const management = new ManagementLoopService(new InMemoryManagementLoopRepository(new InMemoryEventStore()));
     const tasks = new TaskCommandService(new InMemoryTaskCommandRepository());
     const conversation = (await tasks.workspace(context)).conversation;
     const task = (await tasks.publishMission(context, {
@@ -207,7 +207,7 @@ describe("LLM-native Skill and Tool routing", () => {
         description: "读取当前任务交接链。",
         acceptanceCriteria: "返回可核验的交接链结果。",
         requiredSkills: ["交付"], assignmentMode: "direct", assigneeId: DEMO_PRODUCT_OWNER_ID,
-        priority: "medium", dueAt: "2030-08-19T10:00:00.000Z", capacityPoints: 1,
+        startedAt: "2030-08-01T00:00:00.000Z", estimatedDays: 7, priority: "medium", dueAt: "2030-08-19T10:00:00.000Z", capacityPoints: 1,
       }],
     })).packages[0];
     const tools = new ToolRegistry();

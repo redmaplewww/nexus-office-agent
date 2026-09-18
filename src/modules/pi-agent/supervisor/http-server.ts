@@ -117,6 +117,26 @@ function bearer(request: IncomingMessage): string {
   return value.slice("Bearer ".length);
 }
 
+function optionalDigest(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) throw new SupervisorHttpError(400, "PI_SANDBOX_EXPECTED_DIGEST_INVALID");
+  return value;
+}
+
+function optionalVersion(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || (value as number) < 0) throw new SupervisorHttpError(400, "PI_SANDBOX_EXPECTED_VERSION_INVALID");
+  return value as number;
+}
+
+function mutationOptions(value: Record<string, unknown>): { expectedDigest?: string; expectedVersion?: number } {
+  const expectedDigest = optionalDigest(value.expectedDigest);
+  const expectedVersion = optionalVersion(value.expectedVersion);
+  return {
+    ...(expectedDigest === undefined ? {} : { expectedDigest }),
+    ...(expectedVersion === undefined ? {} : { expectedVersion }),
+  };
+}
 function assertNoCredentialFields(value: unknown): void {
   if (!value || typeof value !== "object") return;
   if (Array.isArray(value)) {
@@ -214,11 +234,11 @@ export function createPiSandboxSupervisorServer(options: PiSandboxSupervisorServ
       case "list": return { status: 200, body: { items: await options.backend.list(binding.sandbox, stringField(object(body).path, "PI_SANDBOX_PATH_INVALID")) } };
       case "write": {
         const value = object(body);
-        return { status: 200, body: await options.backend.write(binding.sandbox, stringField(value.path, "PI_SANDBOX_PATH_INVALID"), stringField(value.content, "PI_SANDBOX_CONTENT_INVALID")) };
+        return { status: 200, body: await options.backend.write(binding.sandbox, stringField(value.path, "PI_SANDBOX_PATH_INVALID"), stringField(value.content, "PI_SANDBOX_CONTENT_INVALID"), mutationOptions(value)) };
       }
       case "patch": {
         const value = object(body);
-        return { status: 200, body: await options.backend.applyPatch(binding.sandbox, stringField(value.path, "PI_SANDBOX_PATH_INVALID"), stringField(value.oldText, "PI_SANDBOX_PATCH_INVALID"), stringField(value.newText, "PI_SANDBOX_PATCH_INVALID")) };
+        return { status: 200, body: await options.backend.applyPatch(binding.sandbox, stringField(value.path, "PI_SANDBOX_PATH_INVALID"), stringField(value.oldText, "PI_SANDBOX_PATCH_INVALID"), stringField(value.newText, "PI_SANDBOX_PATCH_INVALID"), mutationOptions(value)) };
       }
       case "exec": return { status: 200, body: await options.backend.run(binding.sandbox, stringField(object(body).command, "PI_SANDBOX_COMMAND_INVALID")) as PiSandboxResult };
       case "snapshot": return { status: 200, body: await options.backend.snapshot(binding.sandbox) };

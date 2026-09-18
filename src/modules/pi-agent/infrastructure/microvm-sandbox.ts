@@ -8,6 +8,7 @@ import type {
   PiSandboxSpec,
   PiSandboxUsage,
   PiWorkspaceMount,
+  PiSandboxMutationOptions,
 } from "@/src/modules/pi-agent/domain/contracts";
 import type { PiSandboxRunTokenIssuer, PiSandboxRunTokenScope } from "@/src/modules/pi-agent/application/sandbox-token";
 
@@ -57,7 +58,7 @@ export class HttpSandboxSupervisorClient {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
-    if (text.length > 2_000_000) throw new Error("PI_SANDBOX_SUPERVISOR_RESPONSE_TOO_LARGE");
+    if (text && Buffer.byteLength(text, "utf8") > 2_000_000) throw new Error("PI_SANDBOX_SUPERVISOR_RESPONSE_TOO_LARGE");
     let parsed: unknown = undefined;
     if (text) {
       try { parsed = JSON.parse(text); } catch { throw new Error("PI_SANDBOX_SUPERVISOR_RESPONSE_INVALID"); }
@@ -138,12 +139,12 @@ export class HttpSandboxSupervisorClient {
     return result.items;
   }
 
-  async write(sandbox: PiSandbox, path: string, content: string): Promise<PiSandboxFile> {
-    return this.request("POST", `v1/sandboxes/${encodeURIComponent(sandbox.id)}/write`, this.scopeFromSandbox(sandbox), { path, content });
+  async write(sandbox: PiSandbox, path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> {
+    return this.request("POST", `v1/sandboxes/${encodeURIComponent(sandbox.id)}/write`, this.scopeFromSandbox(sandbox), { path, content, ...options });
   }
 
-  async applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string): Promise<PiSandboxFile> {
-    return this.request("POST", `v1/sandboxes/${encodeURIComponent(sandbox.id)}/patch`, this.scopeFromSandbox(sandbox), { path, oldText, newText });
+  async applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> {
+    return this.request("POST", `v1/sandboxes/${encodeURIComponent(sandbox.id)}/patch`, this.scopeFromSandbox(sandbox), { path, oldText, newText, ...options });
   }
 
   async run(sandbox: PiSandbox, command: string, signal?: AbortSignal): Promise<PiSandboxResult> {
@@ -190,8 +191,8 @@ export class RemoteMicroVMSandboxProvider implements PiSandboxProvider {
   applyNetworkPolicy(sandbox: PiSandbox, policy: PiCompiledEgressPolicy, signal?: AbortSignal): Promise<void> { return this.client.applyNetworkPolicy(sandbox, policy, signal); }
   read(sandbox: PiSandbox, path: string): Promise<PiSandboxFile> { return this.client.read(sandbox, path); }
   list(sandbox: PiSandbox, path: string): Promise<string[]> { return this.client.list(sandbox, path); }
-  write(sandbox: PiSandbox, path: string, content: string): Promise<PiSandboxFile> { return this.client.write(sandbox, path, content); }
-  applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string): Promise<PiSandboxFile> { return this.client.applyPatch(sandbox, path, oldText, newText); }
+  write(sandbox: PiSandbox, path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { return this.client.write(sandbox, path, content, options); }
+  applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> { return this.client.applyPatch(sandbox, path, oldText, newText, options); }
   run(sandbox?: PiSandbox, command?: string, signal?: AbortSignal): Promise<PiSandboxResult> {
     if (!sandbox || !command) return Promise.reject(new Error("PI_SANDBOX_INPUT_INVALID"));
     return this.client.run(sandbox, command, signal);

@@ -59,12 +59,21 @@ export function sha256(value: string): string {
 export function createAgentRun(input: {
   tenantId: string; actorId: string; sessionId: string; channel: Channel; traceId: string;
   clientRequestId?: string; conversationId?: string; message: string; contextRefs: string[];
+  /**
+   * 对话内附件（E-168）：附件是这次输入的**一部分**，因此要进输入摘要——
+   * 否则"同一条消息、附了不同文件"会算出同一个摘要，事后无法用摘要证明"当时到底附了什么"。
+   */
+  attachments?: Array<{ id: string; digest: string }>;
 }): AgentRun {
   const now = new Date().toISOString();
   return {
     id: randomUUID(), ...input, agentProfile: "manager-assistant", profileVersion: 1,
     modelPolicy: "tenant-default-v2-skill-tool", autonomy: "L2", riskLevel: 1, status: "created",
-    inputDigest: sha256(JSON.stringify({ message: input.message, contextRefs: input.contextRefs })),
+    inputDigest: sha256(JSON.stringify({
+      message: input.message,
+      contextRefs: input.contextRefs,
+      attachments: (input.attachments ?? []).map((attachment) => `${attachment.id}:${attachment.digest}`),
+    })),
     usage: {}, createdAt: now,
   };
 }

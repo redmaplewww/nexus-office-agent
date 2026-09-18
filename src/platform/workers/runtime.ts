@@ -4,8 +4,17 @@ import { getAgentOrchestrator, getAgentToolRegistry } from "@/src/modules/agent/
 import { PostgresEventStore } from "@/src/modules/events/infrastructure/postgres-event-store";
 import { AgentChannelActionHandler } from "@/src/modules/integration/application/channel-action-handler";
 import { createIdentityConnectorRegistry, PostgresChannelActorContextResolver } from "@/src/modules/integration/infrastructure/postgres-identity-control-plane";
+import { TaskNotificationChannelDispatcher, taskNotificationChannelOptionsFromEnv } from "@/src/modules/integration/application/task-notification-channel";
+import { DEFAULT_TASK_NOTIFICATION_DISPATCH_OPTIONS, TaskNotificationDispatchWorker } from "@/src/modules/integration/application/task-notification-dispatch-worker";
+import { PostgresChannelPreferenceDirectory, PostgresChannelRecipientDirectory, PostgresTaskNotificationChannelSource } from "@/src/modules/integration/infrastructure/postgres-task-notification-channel";
+import { RuntimeTaskNotificationChannelSender } from "@/src/modules/integration/infrastructure/task-notification-channel-sender";
+import { PostgresNotificationDeliveryStore } from "@/src/modules/integration/infrastructure/postgres-notification-store";
 import { getManagementLoopService } from "@/src/modules/management-loop/runtime";
 import { getTaskCommandService } from "@/src/modules/task-command/runtime";
+import { DEFAULT_TASK_REMINDER_OPTIONS, TaskReminderWorker } from "@/src/modules/task-command/application/reminder-worker";
+import { notificationRetentionOptionsFromEnv } from "@/src/modules/task-command/application/notification-retention";
+import { TaskCommandService } from "@/src/modules/task-command/application/service";
+import { PostgresTaskCommandRepository } from "@/src/modules/task-command/infrastructure/postgres-repository";
 import { ManagementChannelActionHandler } from "@/src/modules/management-intelligence/application/channel-action-handler";
 import { createManagementIntelligenceService } from "@/src/modules/management-intelligence/runtime";
 import { createPostgresDatabase } from "@/src/platform/database/postgres";
@@ -36,7 +45,8 @@ import type { WorkerRole } from "@/src/platform/workers/contracts";
 
 function workerRoles(value = process.env.WORKER_ROLES ?? "inbox,agent,outbox"): WorkerRole[] {
   const roles = [...new Set(value.split(",").map((item) => item.trim()).filter(Boolean))];
-  if (roles.some((role) => role !== "inbox" && role !== "agent" && role !== "outbox" && role !== "pi-change-delivery")) {
+  const known: WorkerRole[] = ["inbox", "agent", "outbox", "pi-change-delivery", "task-reminder", "notification-dispatch"];
+  if (roles.some((role) => !known.includes(role as WorkerRole))) {
     if (roles.includes("pi-runner")) throw new Error("PI_RUNNER_REQUIRES_DEDICATED_ENTRYPOINT");
     throw new Error("WORKER_ROLE_INVALID");
   }
@@ -66,7 +76,7 @@ export function createDurableWorkerRuntime() {
   const maxTenantConcurrency = positiveInteger(process.env.WORKER_MAX_CONCURRENT_PER_TENANT, 2);
   const workers = new Map<WorkerRole, TenantWorker>([
     ["inbox", new InboxWorker(new PostgresInboxWorkRepository(database), new DurableInboundEventHandler(channelActions, events, managementChannelActions), leaseMs, maxTenantConcurrency)],
-    ["agent", new AgentJobWorker(new PostgresAgentJobRepository(database), authorization, new ManagementContextProvider(getManagementLoopService()), getAgentToolRegistry(), leaseMs, maxTenantConcurrency)],
+    ["agent", new AgentJobWorker(new PostgresAgentJobRepository(database), authorization, new ManagementContextProvider(getManagementLoopService(), getTaskCommandService()), getAgentToolRegistry(), leaseMs, maxTenantConcurrency)],
     ["outbox", new OutboxDispatcher(new PostgresOutboxWorkRepository(database), leaseMs, maxTenantConcurrency)],
   ]);
   if (roles.includes("pi-change-delivery")) {
@@ -101,6 +111,38 @@ export function createDurableWorkerRuntime() {
       positiveInteger(process.env.PI_CHANGE_DELIVERY_LEASE_MS, 60_000),
     );
     workers.set("pi-change-delivery", new PiChangeDeliveryOutboxWorker(changeDelivery, positiveInteger(process.env.PI_CHANGE_DELIVERY_WORKER_BATCH, 1), gateways.enabled));
+  }
+  if (roles.includes("task-reminder")) {
+    // 复用同一份数据库连接构造服务，避免常驻进程额外开池。
+    // 留存策略（保留多久/是否启用）只在这里从环境变量映射一次，服务与脚本共用同一份口径。
+    const reminders = new TaskCommandService(new PostgresTaskCommandRepository(database), notificationRetentionOptionsFromEnv());
+    workers.set("task-reminder", new TaskReminderWorker(reminders, {
+      intervalMs: positiveInteger(process.env.TASK_REMINDER_INTERVAL_MS, DEFAULT_TASK_REMINDER_OPTIONS.intervalMs),
+      dueSoonHours: positiveInteger(process.env.TASK_REMINDER_DUE_SOON_HOURS, DEFAULT_TASK_REMINDER_OPTIONS.dueSoonHours),
+      blockedEscalationHours: positiveInteger(process.env.TASK_REMINDER_BLOCKED_HOURS, DEFAULT_TASK_REMINDER_OPTIONS.blockedEscalationHours),
+      timeoutMs: positiveInteger(process.env.TASK_REMINDER_TIMEOUT_MS, DEFAULT_TASK_REMINDER_OPTIONS.timeoutMs),
+      summary: {
+        enabled: process.env.TASK_SUMMARY_ENABLED !== "false",
+        scope: process.env.TASK_SUMMARY_SCOPE === "weekly" ? "weekly" : "daily",
+      },
+    }));
+  }
+  if (roles.includes("notification-dispatch")) {
+    // 外部通道投递是独立角色：默认关闭，开启后也只投"用户显式 opt-in 且身份已验证"的通知。
+    const channelOptions = taskNotificationChannelOptionsFromEnv();
+    const deliveryStore = new PostgresNotificationDeliveryStore(database);
+    const dispatcher = new TaskNotificationChannelDispatcher(
+      new PostgresTaskNotificationChannelSource(database),
+      new PostgresChannelRecipientDirectory(database),
+      new PostgresChannelPreferenceDirectory(database),
+      new RuntimeTaskNotificationChannelSender(deliveryStore),
+      channelOptions,
+    );
+    workers.set("notification-dispatch", new TaskNotificationDispatchWorker(dispatcher, {
+      intervalMs: positiveInteger(process.env.TASK_NOTIFICATION_CHANNEL_INTERVAL_MS, DEFAULT_TASK_NOTIFICATION_DISPATCH_OPTIONS.intervalMs),
+      timeoutMs: positiveInteger(process.env.TASK_NOTIFICATION_CHANNEL_TIMEOUT_MS, DEFAULT_TASK_NOTIFICATION_DISPATCH_OPTIONS.timeoutMs),
+      enabled: channelOptions.enabled,
+    }));
   }
   const enabled = roles.map((role) => workers.get(role)!);
   const supervisor = new WorkerSupervisor(

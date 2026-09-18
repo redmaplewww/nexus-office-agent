@@ -9,17 +9,18 @@ import type {
   PiSandboxSpec,
   PiSandboxUsage,
   PiWorkspaceMount,
+  PiSandboxMutationOptions,
 } from "@/src/modules/pi-agent/domain/contracts";
 import { HttpSandboxSupervisorClient, RemoteMicroVMSandboxProvider } from "@/src/modules/pi-agent/infrastructure/microvm-sandbox";
 import { createPiSandboxRunTokenIssuerFromEnv } from "@/src/modules/pi-agent/application/sandbox-token";
 
 function normalizeSandboxPath(input: string): string {
-  const value = input.trim().replaceAll("\\", "/");
-  if (!value || value.startsWith("/") || /^[a-zA-Z]:\//.test(value)) throw new Error("PI_SANDBOX_PATH_INVALID");
-  const parts = value.split("/").filter(Boolean);
-  if (parts.some((part) => part === ".." || part === ".")) throw new Error("PI_SANDBOX_PATH_INVALID");
+  const value = input.trim();
+  if (!value || value.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(value) || value.includes("\\") || /[\x00-]/.test(value)) throw new Error("PI_SANDBOX_PATH_INVALID");
+  const parts = value.split("/");
+  if (parts.some((part) => part === ".." || part === "." || part === "")) throw new Error("PI_SANDBOX_PATH_INVALID");
   const normalized = parts.join("/");
-  if (normalized.length > 512) throw new Error("PI_SANDBOX_PATH_TOO_LONG");
+  if (Buffer.byteLength(normalized, "utf8") > 512) throw new Error("PI_SANDBOX_PATH_TOO_LONG");
   return normalized;
 }
 
@@ -27,9 +28,11 @@ function digest(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+type VirtualFile = { content: string; version: number };
+
 type VirtualState = {
   spec: PiSandboxSpec;
-  files: Map<string, string>;
+  files: Map<string, VirtualFile>;
   limits?: PiSandboxLimits;
   networkPolicy?: PiCompiledEgressPolicy;
   status: "running" | "terminating";
@@ -51,6 +54,7 @@ export class VirtualSandboxProvider implements PiSandboxProvider {
       id,
       root: `virtual://${spec.tenantId}/${spec.sessionId}`,
       provider: "virtual",
+      executionBoundary: "host",
       tenantId: spec.tenantId,
       actorId: spec.actorId,
       sessionId: spec.sessionId,
@@ -90,9 +94,9 @@ export class VirtualSandboxProvider implements PiSandboxProvider {
 
   async read(sandbox: PiSandbox, path: string): Promise<PiSandboxFile> {
     const normalized = normalizeSandboxPath(path);
-    const content = this.activeState(sandbox).files.get(normalized);
-    if (content === undefined) throw new Error("PI_SANDBOX_FILE_NOT_FOUND");
-    return { path: normalized, content, digest: digest(content) };
+    const entry = this.activeState(sandbox).files.get(normalized);
+    if (entry === undefined) throw new Error("PI_SANDBOX_FILE_NOT_FOUND");
+    return { path: normalized, content: entry.content, digest: digest(entry.content), version: entry.version };
   }
 
   async list(sandbox: PiSandbox, path: string): Promise<string[]> {
@@ -106,17 +110,31 @@ export class VirtualSandboxProvider implements PiSandboxProvider {
     return [...values].sort();
   }
 
-  async write(sandbox: PiSandbox, path: string, content: string): Promise<PiSandboxFile> {
+  async write(sandbox: PiSandbox, path: string, content: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> {
     const normalized = normalizeSandboxPath(path);
-    if (content.length > 2_000_000) throw new Error("PI_SANDBOX_FILE_TOO_LARGE");
-    this.activeState(sandbox).files.set(normalized, content);
-    return { path: normalized, content, digest: digest(content) };
+    if (Buffer.byteLength(content, "utf8") > 1_500_000) throw new Error("PI_SANDBOX_FILE_TOO_LARGE");
+    const state = this.activeState(sandbox);
+    const existing = state.files.get(normalized);
+    if (options?.expectedDigest !== undefined && digest(existing?.content ?? "") !== options.expectedDigest) throw new Error("PI_SANDBOX_FILE_DIGEST_MISMATCH");
+    if (options?.expectedVersion !== undefined && (existing?.version ?? 0) !== options.expectedVersion) throw new Error("PI_SANDBOX_FILE_VERSION_CONFLICT");
+    const version = (existing?.version ?? 0) + 1;
+    state.files.set(normalized, { content, version });
+    const file = { path: normalized, content, digest: digest(content), version };
+    const verified = await this.read(sandbox, normalized);
+    if (verified.digest !== file.digest || verified.version !== file.version || verified.content !== content) throw new Error("PI_SANDBOX_READ_AFTER_WRITE_MISMATCH");
+    return file;
   }
 
-  async applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string): Promise<PiSandboxFile> {
+  async applyPatch(sandbox: PiSandbox, path: string, oldText: string, newText: string, options?: PiSandboxMutationOptions): Promise<PiSandboxFile> {
     const current = await this.read(sandbox, path);
-    if (!current.content.includes(oldText)) throw new Error("PI_SANDBOX_PATCH_CONTEXT_NOT_FOUND");
-    return this.write(sandbox, current.path, current.content.replace(oldText, newText));
+    const first = current.content.indexOf(oldText);
+    if (first < 0) throw new Error("PI_SANDBOX_PATCH_CONTEXT_NOT_FOUND");
+    if (current.content.indexOf(oldText, first + oldText.length) >= 0) throw new Error("PI_SANDBOX_PATCH_CONTEXT_AMBIGUOUS");
+    return this.write(sandbox, current.path, current.content.slice(0, first) + newText + current.content.slice(first + oldText.length), {
+      ...options,
+      expectedDigest: options?.expectedDigest ?? current.digest,
+      expectedVersion: options?.expectedVersion ?? current.version,
+    });
   }
 
   async run(sandbox?: PiSandbox): Promise<PiSandboxResult> {
@@ -132,14 +150,14 @@ export class VirtualSandboxProvider implements PiSandboxProvider {
   async snapshot(sandbox: PiSandbox): Promise<{ files: PiSandboxFile[]; diff: string; digest: string }> {
     const files = [...this.activeState(sandbox).files.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
-      .map(([path, content]) => ({ path, content, digest: digest(content) }));
+      .map(([path, file]) => ({ path, content: file.content, digest: digest(file.content), version: file.version }));
     const serialized = JSON.stringify(files);
     return { files, diff: files.map((file) => `+++ ${file.path}\n${file.content}`).join("\n"), digest: digest(serialized) };
   }
 
   async collectUsage(sandbox: PiSandbox): Promise<PiSandboxUsage> {
     const state = this.activeState(sandbox);
-    const diskBytes = [...state.files.values()].reduce((sum, content) => sum + Buffer.byteLength(content), 0);
+    const diskBytes = [...state.files.values()].reduce((sum, file) => sum + Buffer.byteLength(file.content, "utf8"), 0);
     return { cpuMillis: 0, memoryBytesPeak: 0, pidsPeak: 0, diskBytes, outputBytes: 0, collectedAt: new Date().toISOString() };
   }
 

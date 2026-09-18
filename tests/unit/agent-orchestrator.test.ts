@@ -14,8 +14,8 @@ import { InMemoryManagementLoopRepository } from "@/src/modules/management-loop/
 import { createDevelopmentRequestContext, DEMO_PROJECT_ID } from "@/src/platform/context/development-context";
 
 function fixture(model: ModelGateway = new FakeModelGateway("接口延迟正在压缩灰度验证窗口，建议先缩小灰度范围。")) {
-  const repository = new InMemoryManagementLoopRepository();
-  const management = new ManagementLoopService(repository, new InMemoryEventStore());
+  const repository = new InMemoryManagementLoopRepository(new InMemoryEventStore());
+  const management = new ManagementLoopService(repository);
   const store = new InMemoryAgentStore();
   const tools = new ToolRegistry();
   registerManagementTools(tools, management);
@@ -40,6 +40,42 @@ function riskCallingModel(title = "客户验收人尚未确认"): ModelGateway {
 }
 
 describe("Agent orchestrator", () => {
+  it("P5: 逐步上报真实阶段，并且回调抛错不影响运行结果", async () => {
+    const { orchestrator } = fixture();
+    const stages: string[] = [];
+    const run = await orchestrator.createRun(createDevelopmentRequestContext("agent-stage"), { message: "分析当前项目风险", contextRefs: [`project:${DEMO_PROJECT_ID}`] }, {
+      onStage: (event) => {
+        stages.push(event.stage);
+        expect(event.label.length).toBeGreaterThan(0);
+        expect(event.at).toBeTruthy();
+        // 文案不得暴露 R2/R3 之类的内部等级
+        expect(event.label).not.toMatch(/\bR[0-4]\b/);
+      },
+    });
+    expect(run.status).toBe("succeeded");
+    expect(stages[0]).toBe("classification");
+    expect(stages).toContain("context");
+    expect(stages).toContain("thinking");
+    expect(stages[stages.length - 1]).toBe("answer");
+
+    // 进度上报是旁路：回调抛错不能让运行失败
+    const tolerant = await orchestrator.createRun(createDevelopmentRequestContext("agent-stage-throws"), { message: "分析当前项目风险" }, {
+      onStage: () => { throw new Error("CLIENT_DISCONNECTED"); },
+    });
+    expect(tolerant.status).toBe("succeeded");
+  });
+
+  it("P5: 工具阶段上报工具与其所属 Skill，且标注开始/结束", async () => {
+    const { orchestrator } = fixture(riskCallingModel());
+    const toolStages: Array<{ phase?: string; toolId?: string; skillTitle?: string }> = [];
+    await orchestrator.createRun(createDevelopmentRequestContext("agent-stage-tool"), { message: "请登记这一项风险" }, {
+      onStage: (event) => { if (event.stage === "tool") toolStages.push({ phase: event.phase, toolId: event.toolId, skillTitle: event.skillTitle }); },
+    });
+    expect(toolStages.some((item) => item.phase === "started" && item.toolId === "management.create_risk")).toBe(true);
+    expect(toolStages.some((item) => item.phase === "finished" && item.toolId === "management.create_risk")).toBe(true);
+    expect(toolStages.find((item) => item.skillTitle)?.skillTitle).toBeTruthy();
+  });
+
   it("answers with permission-filtered citations and model usage", async () => {
     const { orchestrator } = fixture();
     const run = await orchestrator.createRun(createDevelopmentRequestContext("agent-answer"), {
@@ -61,6 +97,15 @@ describe("Agent orchestrator", () => {
     expect(run.usage.degraded).toBe(true);
     expect(run.output?.content).toContain("模型暂时不可用");
     expect(run.output?.citations.length).toBeGreaterThan(0);
+  });
+
+  it("degrades with a clear result when the provider itself is unavailable", async () => {
+    const unavailable: ModelGateway = { async complete() { throw new Error("MODEL_PROVIDER_UNAVAILABLE"); } };
+    const { orchestrator } = fixture(unavailable);
+    const run = await orchestrator.createRun(createDevelopmentRequestContext(), { message: "总结风险" });
+    expect(run.status).toBe("succeeded");
+    expect(run.usage.degraded).toBe(true);
+    expect(run.output?.content).toContain("模型暂时不可用");
   });
 
   it("fails closed on a malformed final model payload", async () => {
@@ -175,5 +220,94 @@ describe("proposal integrity", () => {
     });
     expect(() => approveProposal(proposal, "actor", proposal.proposalHash, new Date("2026-01-02T00:00:00Z"))).toThrow("PROPOSAL_EXPIRED");
     expect(() => approveProposal({ ...proposal, input: { value: 2 } }, "actor", proposal.proposalHash, new Date("2025-01-01T00:00:00Z"))).toThrow("PROPOSAL_INTEGRITY_VIOLATION");
+  });
+});
+
+describe("P2 amendable proposal preview", () => {
+  it("supersedes an AI draft with corrected input and only the new proposal is confirmable", async () => {
+    const { orchestrator, store } = fixture(riskCallingModel("验收人未确认（待修正）"));
+    const context = createDevelopmentRequestContext("agent-amend");
+    const run = await orchestrator.createRun(context, { message: "登记风险：验收人未确认（待修正）" });
+    expect(run.status).toBe("awaiting_confirmation");
+    const original = await orchestrator.getProposal(context, run.output!.proposalId!);
+    const originalInput = original.input as { title: string };
+
+    const amended = await orchestrator.amendProposal(context, original.id, original.proposalHash, {
+      ...originalInput,
+      title: "验收人已确认（人工修正）",
+    });
+    expect(amended.proposal.id).not.toBe(original.id);
+    expect(amended.proposal.proposalHash).not.toBe(original.proposalHash);
+    expect(amended.proposal.status).toBe("pending");
+    expect(amended.proposal.preview).toContain("验收人已确认");
+    expect(amended.supersededId).toBe(original.id);
+
+    // 旧提案已作废，不能再确认；篡改 hash 也会被拒绝
+    const superseded = await store.getProposal(context.tenantId, original.id);
+    expect(superseded?.status).toBe("revoked");
+    await expect(orchestrator.confirmProposal(context, original.id, original.proposalHash)).rejects.toThrow("PROPOSAL_NOT_CONFIRMABLE:revoked");
+    await expect(orchestrator.amendProposal(context, original.id, "0".repeat(64), originalInput)).rejects.toThrow("CONFIRMATION_HASH_MISMATCH");
+
+    // 无实际变更时拒绝空转；新提案可正常确认且只排入一次
+    await expect(orchestrator.amendProposal(context, amended.proposal.id, amended.proposal.proposalHash, amended.proposal.input)).rejects.toThrow("PROPOSAL_AMEND_NO_CHANGE");
+    const confirmed = await orchestrator.confirmProposal(context, amended.proposal.id, amended.proposal.proposalHash);
+    expect(confirmed.run.status).toBe("queued");
+    expect([...store.toolCalls.values()][0]).toMatchObject({ status: "queued", inputDigest: amended.proposal.inputDigest });
+    expect(store.proposals.get(`${context.tenantId}:${original.id}`)?.status).toBe("revoked");
+  });
+
+  it("blocks amending a proposal that is not owned by the caller", async () => {
+    const { orchestrator } = fixture(riskCallingModel("他人提案不可改"));
+    const owner = createDevelopmentRequestContext("amend-owner");
+    const run = await orchestrator.createRun(owner, { message: "登记风险：他人提案不可改" });
+    const original = await orchestrator.getProposal(owner, run.output!.proposalId!);
+    const outsider = createDevelopmentRequestContext("amend-outsider");
+    outsider.actorId = "another-actor";
+    await expect(orchestrator.amendProposal(outsider, original.id, original.proposalHash, original.input)).rejects.toThrow("PROPOSAL_NOT_FOUND");
+  });
+
+  it("token 级流式：增量按顺序给出，拼接结果与最终回答一致", async () => {
+    const { orchestrator } = fixture(new FakeModelGateway("接口延迟正在压缩灰度验证窗口，建议先缩小灰度范围。"));
+    const context = createDevelopmentRequestContext("stream-delta");
+    const deltas: Array<{ text: string; round: number }> = [];
+    const stages: string[] = [];
+    const run = await orchestrator.createRun(context, { message: "分析当前项目风险" }, {
+      onStage: (stage) => stages.push(stage.stage),
+      onDelta: (delta) => deltas.push({ text: delta.text, round: delta.round }),
+    });
+
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(deltas.map((item) => item.text).join("")).toBe(run.output?.content);
+    expect(deltas.every((item) => item.round === 1)).toBe(true);
+    expect(deltas.every((item) => item.text.length > 0)).toBe(true);
+    // 阶段事件仍然照常上报（流式是附加能力，不替代阶段进度）。
+    expect(stages).toEqual(expect.arrayContaining(["classification", "context", "thinking", "answer"]));
+  });
+
+  it("没有人监听或模型通道不支持流式时不走流式（保持整段调用）", async () => {
+    const { orchestrator } = fixture(new FakeModelGateway("整段回答"));
+    const context = createDevelopmentRequestContext("stream-none");
+
+    // 1) 没有 onDelta：即使网关有 completeStream 也不调用它。
+    const noListener = await orchestrator.createRun(context, { message: "分析当前项目风险" }, { onStage: () => undefined });
+    expect(noListener.output?.content).toBe("整段回答");
+
+    // 2) 只有 complete 的网关：给了 onDelta 也没有增量，但运行照常成功。
+    const legacyOnly: ModelGateway = { async complete() { return { content: JSON.stringify({ answer: "旧通道回答" }), provider: "legacy", model: "legacy", inputTokens: 1, outputTokens: 1, latencyMs: 1 }; } };
+    const { orchestrator: legacy } = fixture(legacyOnly);
+    const deltas: string[] = [];
+    const run = await legacy.createRun(context, { message: "分析当前项目风险" }, { onDelta: (delta) => deltas.push(delta.text) });
+    expect(deltas).toEqual([]);
+    expect(run.output?.content).toBe("旧通道回答");
+  });
+
+  it("流式预览的异常不影响运行结果", async () => {
+    const { orchestrator } = fixture(new FakeModelGateway("预览抛错也要有结果"));
+    const context = createDevelopmentRequestContext("stream-throwing");
+    const run = await orchestrator.createRun(context, { message: "分析当前项目风险" }, {
+      onDelta: () => { throw new Error("CLIENT_DISCONNECTED"); },
+    });
+    expect(run.status).toBe("succeeded");
+    expect(run.output?.content).toBe("预览抛错也要有结果");
   });
 });
